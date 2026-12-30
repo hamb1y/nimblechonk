@@ -299,12 +299,13 @@ void init(const char* nvrtc_dll) {
     if (const std::string e = arch_error(g_name, maj, min); !e.empty()) die("%s", e.c_str());
     g_arch = strf("sm_%d%d", maj, min);
     g_cc = maj * 10 + min;
-    // Choose architecture-accelerated NVRTC target when supported by the loaded NVRTC version.
+    // Choose architecture-accelerated NVRTC virtual target when supported by the loaded NVRTC version.
     g_nvrtc_arch = g_arch;
-    if (g_cc == 90 && g_nvrtc_ver >= 120) g_nvrtc_arch = "sm_90a";
+    if (g_cc == 90 && g_nvrtc_ver >= 120) g_nvrtc_arch = "compute_90a";
     else if (g_cc == 100 && g_nvrtc_ver >= 128) g_nvrtc_arch = "compute_100a";
     else if (g_cc == 103 && g_nvrtc_ver >= 129) g_nvrtc_arch = "compute_103a";
-    else if (g_cc >= 120 && g_nvrtc_ver >= 128) g_nvrtc_arch = strf("compute_%da", g_cc);
+    else if (g_cc == 120 && g_nvrtc_ver >= 128) g_nvrtc_arch = "compute_120a";
+    else if (g_cc == 121 && g_nvrtc_ver >= 129) g_nvrtc_arch = "compute_121a";
     cuDeviceGetAttribute(&g_sm_count, 16 /*MULTIPROCESSOR_COUNT*/, dev);
     cuDeviceGetAttribute(&g_l2_bytes, 38 /*L2_CACHE_SIZE*/, dev);
     cuDeviceGetAttribute(&g_smem_per_sm, 81 /*MAX_SHARED_MEMORY_PER_MULTIPROCESSOR*/, dev);
