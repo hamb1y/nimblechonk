@@ -9,6 +9,9 @@ handling/web-svelte/node_modules/
 handling/web-svelte/.svelte-kit/
 handling/web-svelte/.codex-summary.md
 
+# Ephemeral subagent goal files
+.agents/*.goal.txt
+
 # Runtime state & logs
 data/
 *.ncx
