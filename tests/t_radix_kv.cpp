@@ -236,13 +236,13 @@ static void test_handling_and_radix_helpers() {
     {
         std::vector<ChatMessage> out;
         std::string err;
-        Json bad_empty = Json::parse("[]", 2);
+        nlohmann::json bad_empty = nlohmann::json::parse("[]");
         check(!parse_messages_json(bad_empty, out, err) && !err.empty(),
               "http_proto: rejects empty messages array cleanly");
 
         err.clear();
         const char* bad_img_raw = "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]";
-        Json bad_img = Json::parse(bad_img_raw, strlen(bad_img_raw));
+        nlohmann::json bad_img = nlohmann::json::parse(bad_img_raw);
         check(!parse_messages_json(bad_img, out, err) && !err.empty(),
               "http_proto: rejects missing image_url cleanly");
 
@@ -259,16 +259,22 @@ static void test_handling_and_radix_helpers() {
     }
 }
 
-int main() {
-    gpu::init();
-    // Non-overlapping compaction (sink=16, tail=64, len=300 -> src_tail0=236 > 80)
-    test_attn_compact(false, 300, 16, 64, "FP32 non-overlap");
-    test_attn_compact(true,  300, 16, 64, "FP8 non-overlap");
-    // Overlapping compaction (sink=32, tail=200, len=250 -> dst [32..232) overlaps src [50..250)!)
-    test_attn_compact(false, 250, 32, 200, "FP32 overlap");
-    test_attn_compact(true,  250, 32, 200, "FP8 overlap");
-    // Zero sink edge case
-    test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
+int main(int argc, char** argv) {
+    bool cpu_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--cpu-only") == 0) cpu_only = true;
+    }
+    if (!cpu_only) {
+        gpu::init();
+        // Non-overlapping compaction (sink=16, tail=64, len=300 -> src_tail0=236 > 80)
+        test_attn_compact(false, 300, 16, 64, "FP32 non-overlap");
+        test_attn_compact(true,  300, 16, 64, "FP8 non-overlap");
+        // Overlapping compaction (sink=32, tail=200, len=250 -> dst [32..232) overlaps src [50..250)!)
+        test_attn_compact(false, 250, 32, 200, "FP32 overlap");
+        test_attn_compact(true,  250, 32, 200, "FP8 overlap");
+        // Zero sink edge case
+        test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
+    }
     test_yaml_config();
     test_handling_and_radix_helpers();
 

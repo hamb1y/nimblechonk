@@ -35,7 +35,16 @@ Additional Third-Party Material in NimbleChonk
 3. Linux Async I/O
    Dynamically links against liburing (LGPL-2.1 / MIT) and system POSIX libraries.
 
-4. Model & Unicode Data (inherited from ChonkStream NOTICE)
+4. Vendored MIT Single-Header Libraries (third_party/)
+   - cpp-httplib v0.73.0 (third_party/httplib.h)
+     Copyright (c) 2017-2026 Yuji Hirose (yhirose/cpp-httplib)
+     Licensed under the MIT License.
+   - JSON for Modern C++ v3.12.0 (third_party/json.hpp)
+     Copyright (c) 2013-2025 Niels Lohmann (nlohmann/json)
+     Licensed under the MIT License.
+   Full license texts and checksums: third_party/LICENSES.md
+
+5. Model & Unicode Data (inherited from ChonkStream NOTICE)
    - Mistral AI Mistral 5 Nano weights, tekken.json, and params.json are NOT
      distributed in this repository. Users obtain them separately under the
      model's license.
