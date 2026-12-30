@@ -72,13 +72,20 @@ RT_FN(int, nvrtcGetPTX, nvrtcProgram, char*);
 RT_FN(int, nvrtcGetProgramLogSize, nvrtcProgram, size_t*);
 RT_FN(int, nvrtcGetProgramLog, nvrtcProgram, char*);
 RT_FN(int, nvrtcDestroyProgram, nvrtcProgram*);
+RT_FN(int, nvrtcVersion, int*, int*);
 
 struct Module { CUmodule mod; std::string name; };
 
 static bool g_init = false;
 static char g_name[128] = "";
 static std::string g_arch = "sm_120";
+static std::string g_nvrtc_arch = "sm_120";
 static int g_cc = 0;
+static int g_sm_count = 0;
+static int g_l2_bytes = 0;
+static int g_smem_per_sm = 0;
+static int g_smem_per_block = 0;
+static int g_nvrtc_ver = 0;
 static size_t g_total = 0;
 static CUcontext g_ctx = nullptr;
 static thread_local bool g_side = false;           // use_context() was called on this thread
@@ -276,6 +283,11 @@ void init(const char* nvrtc_dll) {
     if (!rt) die("cannot load NVRTC from %s (error %lu)", path.c_str(), GetLastError());
     BIND(rt, nvrtcCreateProgram); BIND(rt, nvrtcCompileProgram); BIND(rt, nvrtcGetPTXSize); BIND(rt, nvrtcGetPTX);
     BIND(rt, nvrtcGetProgramLogSize); BIND(rt, nvrtcGetProgramLog); BIND(rt, nvrtcDestroyProgram);
+    nvrtcVersion = (decltype(nvrtcVersion))(void*)GetProcAddress(rt, "nvrtcVersion");
+    if (nvrtcVersion) {
+        int nmaj = 0, nmin = 0;
+        if (nvrtcVersion(&nmaj, &nmin) == 0) g_nvrtc_ver = nmaj * 10 + nmin;
+    }
 
     CK(cuInit(0));
     CUdevice dev;
@@ -287,6 +299,16 @@ void init(const char* nvrtc_dll) {
     if (const std::string e = arch_error(g_name, maj, min); !e.empty()) die("%s", e.c_str());
     g_arch = strf("sm_%d%d", maj, min);
     g_cc = maj * 10 + min;
+    // Choose architecture-accelerated NVRTC target when supported by the loaded NVRTC version.
+    g_nvrtc_arch = g_arch;
+    if (g_cc == 90 && g_nvrtc_ver >= 120) g_nvrtc_arch = "sm_90a";
+    else if (g_cc == 100 && g_nvrtc_ver >= 128) g_nvrtc_arch = "compute_100a";
+    else if (g_cc == 103 && g_nvrtc_ver >= 129) g_nvrtc_arch = "compute_103a";
+    else if (g_cc >= 120 && g_nvrtc_ver >= 128) g_nvrtc_arch = strf("compute_%da", g_cc);
+    cuDeviceGetAttribute(&g_sm_count, 16 /*MULTIPROCESSOR_COUNT*/, dev);
+    cuDeviceGetAttribute(&g_l2_bytes, 38 /*L2_CACHE_SIZE*/, dev);
+    cuDeviceGetAttribute(&g_smem_per_sm, 81 /*MAX_SHARED_MEMORY_PER_MULTIPROCESSOR*/, dev);
+    cuDeviceGetAttribute(&g_smem_per_block, 97 /*MAX_SHARED_MEMORY_PER_BLOCK_OPTIN*/, dev);
     CUcontext ctx;
     CK(cuCtxCreate_v2(&ctx, 0, dev));
     g_ctx = ctx;
@@ -303,6 +325,12 @@ void use_context() {
 }
 const char* device_name() { return g_name; }
 int arch() { return g_cc; }
+int sm_count() { return g_sm_count; }
+int l2_cache_bytes() { return g_l2_bytes; }
+int max_smem_per_sm() { return g_smem_per_sm; }
+int max_smem_per_block() { return g_smem_per_block; }
+int nvrtc_version() { return g_nvrtc_ver; }
+std::string arch_nvrtc_target() { return g_nvrtc_arch; }
 size_t mem_free() { size_t f = 0, t = 0; CK(cuMemGetInfo_v2(&f, &t)); return f; }
 size_t mem_total() { return g_total; }
 
@@ -461,7 +489,7 @@ Module* compile(const char* name, const char* source, const std::vector<std::str
     }
     nvrtcProgram prog;
     if (nvrtcCreateProgram(&prog, source, name, 0, nullptr, nullptr)) die("nvrtcCreateProgram failed for %s", name);
-    std::vector<std::string> opts = {"--gpu-architecture=" + g_arch, "--std=c++17", "-default-device"};
+    std::vector<std::string> opts = {"--gpu-architecture=" + g_nvrtc_arch, "--std=c++17", "-default-device"};
     for (auto& d : defines) opts.push_back("-D" + d);
     std::vector<const char*> copts;
     for (auto& o : opts) copts.push_back(o.c_str());

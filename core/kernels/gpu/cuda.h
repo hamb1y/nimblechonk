@@ -36,10 +36,16 @@ const char* device_name();
 // at once, before the long loading of the model.
 inline std::string arch_error(const char* name, int major, int minor) {
     if (major >= 8) return "";
-    return strf("this graphics card is too old for ChonkStream: %s has compute capability %d.%d, and 8.0 or higher is needed (GeForce RTX 30 series, "
-                "RTX A series, or newer). A newer driver does not help", name, major, minor);
+    return strf("this graphics card is too old for NimbleChonk: %s has compute capability %d.%d, and 8.0 or higher is needed (GeForce RTX 30 series, "
+                "RTX A series, A100, or newer). A newer driver does not help", name, major, minor);
 }
 int arch();                       // compute capability of the card, major * 10 + minor (12 x 10 = 120 for sm_120)
+int sm_count();                   // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+int l2_cache_bytes();             // CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE
+int max_smem_per_sm();            // CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
+int max_smem_per_block();         // CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
+int nvrtc_version();              // major * 10 + minor (e.g. 128 for CUDA 12.8, 130 for CUDA 13.0)
+std::string arch_nvrtc_target();  // arch-accelerated NVRTC target (e.g. sm_90a, compute_100a, compute_103a, compute_120a)
 
 // Device loss. A sticky CUDA error (launch failure, illegal address, device removed or reset, ...) leaves the context
 // unusable: every later call fails too. is_device_lost_error() names those codes. When a handler is installed (nc serve),
