@@ -1,5 +1,8 @@
 // main.cpp — Clean NimbleChonk CLI: serve | run | bench | sweep | config
 #include <signal.h>
+#ifdef NC_HIP
+#include <hip/hip_runtime_api.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -364,8 +367,22 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
     }
     printf("  GPU:\n");
     fflush(stdout);
+#ifdef NC_HIP
+    // Query the same visible device the engine uses, without requiring a separate management utility.
+    hipDeviceProp_t props{};
+    size_t free_bytes = 0, total_bytes = 0;
+    hipError_t err = hipGetDeviceProperties(&props, 0);
+    if (err == hipSuccess) err = hipMemGetInfo(&free_bytes, &total_bytes);
+    if (err == hipSuccess) {
+        printf("    HIP: %s (%s, wave%d), %.0f MiB total, %.0f MiB free\n", props.name, props.gcnArchName,
+               props.warpSize, total_bytes / 1048576.0, free_bytes / 1048576.0);
+    } else {
+        printf("    HIP device 0 unavailable: %s\n", hipGetErrorString(err));
+    }
+#else
     int rc = system("nvidia-smi --query-gpu=name,driver_version,memory.total,memory.free --format=csv,noheader 2>/dev/null | sed 's/^/    /'");
     if (rc != 0) printf("    (nvidia-smi unavailable)\n");
+#endif
     printf("  Telemetry:  %s | extended=%s | endpoint=%s\n",
            cfg.telemetry.offline ? "offline" : "online",
            cfg.telemetry.extended ? "on" : "off",

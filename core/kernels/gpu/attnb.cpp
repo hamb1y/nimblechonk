@@ -249,7 +249,15 @@ extern "C" __global__ void __launch_bounds__(ATHR) ab_emit(const float* __restri
 #define CQSTR (CQB + IH)                                 /* row of the prepared queries in 16-byte units: codes, then (a, b, c, w) per head */
 #define CMAGIC 12582912.0f                               /* 1.5 x 2^23: adding it rounds to an integer kept in the low bits */
 #define CSWZ(r, c, n) ((r) * (n) + ((c) ^ ((n) % 8 == 0 ? (r) & 7 : 0)))    /* the xor stays in the row only if n is a multiple of 8 */
-__device__ __forceinline__ int dp4(unsigned a, unsigned b, int c) { int d; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d; }
+__device__ __forceinline__ int dp4(unsigned a, unsigned b, int c) {
+#ifdef NC_HIP
+    return __dp4a((int)a, (int)b, c);
+#else
+    int d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+#endif
+}
 
 // one row of queries per block of 128 threads
 extern "C" __global__ void ab_cq(const float* __restrict__ iq, const float* __restrict__ ikw, uint4* __restrict__ out)
@@ -421,7 +429,7 @@ __device__ __forceinline__ void ab_ctile(const uint4* __restrict__ cq, const cac
 // registers, and walks the MSQ rows of the tile 16 at a time (their codes come through the L1 cache).
 //   Fragments: lane l holds rows l / 4 and l / 4 + 8 of the 16, keys 2 (l % 4) and 2 (l % 4) + 1 of the 8 (results), and of
 //   every row / key it feeds the 8 code words 8 (l % 4) .. + 7: the instruction only needs both sides to agree on the dims.
-#if ID == 128 && __CUDA_ARCH__ >= 800
+#if !defined(NC_HIP) && ID == 128 && __CUDA_ARCH__ >= 800
 #define CMMA 1
 #define MKEYS (8 * MKG)
 __device__ __forceinline__ void mma8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
@@ -830,9 +838,7 @@ extern "C" __global__ void ab_part(const float* __restrict__ qkv, const cache_t*
 //   softmax: attn_part's code (one warp per head, lane = jj mod 32).
 //   acc    : one chain per (head, dim) over the block's rows in order, as attn_part; a thread owns 8 heads x 4 dims.
 //   K, then V, of the block's rows are decoded once into shared memory; the query is read through the L1 cache.
-#if FP8 && (HD % 128) == 0 && (NH % 8) == 0 && (JMAX % 4) == 0 && JMAX * HD <= 8192
-#define PART8 1
-#define P8T  (NH * JMAX / 4)                             /* threads: NH/4 head groups x JMAX/4 row groups x 4 */
+#if P8T
 #define P8N  ((JMAX * (HD / 4) + P8T - 1) / P8T)         /* float4 chunks a thread decodes */
 #define HDC  (HD / 4)                                    /* float4 chunks of a row */
 #define P8SW(r, c) ((r) * HDC + ((c) ^ ((r) & 7)))
@@ -982,7 +988,16 @@ extern "C" __global__ void __launch_bounds__(P8T) ab_part8(const float* __restri
 #if PART16
 // four E4M3 bytes -> fp32 x (sc256 / 256). The fields of the byte moved to the fields of a half give the value / 256, subnormal
 // codes included, and the conversion is exact. (sc256 = 256 x scale is finite for every row whose largest value is below 2.9e38.)
-__device__ __forceinline__ float half_of(unsigned x) { const unsigned short u = (unsigned short)x; float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(u)); return f; }
+__device__ __forceinline__ float half_of(unsigned x) {
+    const unsigned short u = (unsigned short)x;
+#ifdef NC_HIP
+    return nc_half_float(u);
+#else
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(u));
+    return f;
+#endif
+}
 __device__ __forceinline__ float4 dec8x4(unsigned w, float sc256) {
     const unsigned a = ((w << 7) & 0x3F803F80u) | ((w << 8) & 0x80008000u), b = ((w >> 1) & 0x3F803F80u) | (w & 0x80008000u);
     return make_float4(half_of(a) * sc256, half_of(b) * sc256, half_of(a >> 16) * sc256, half_of(b >> 16) * sc256);
@@ -1019,10 +1034,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) ab_part16(const float* __re
         vw[e] = *(const unsigned*)(rp + HD4 + 4 * ch);
         sw[e] = *(const unsigned*)(rp + 2 * HD4) >> (8 * (ch >> 5));
     }
+#ifndef NC_HIP
     if (srow && i + 2 < (int)gridDim.y && t < 160) {     // a row = 516 bytes = 5 lines
         const u8* rp = K + (size_t)srow[2 * TOPK + j0 + lane] * KVSTR + (warp < 4 ? warp * 128 : KVSTR - 4);
         asm volatile("prefetch.global.L2 [%0];" :: "l"(rp));
     }
+#endif
     float4 q[4][4];                                      // [head][chunk sid + 16 x]
     const float4* qp = (const float4*)(qkv + (size_t)rb * QSTR) + 4 * hg * HDC + sid;
 #pragma unroll
@@ -1171,7 +1188,7 @@ struct AbMod {
     int cap = 0;                        // CAP of the fused search (0: this shape has none)
     int part_thr = 256;                 // threads per block of `part` (ab_part, or ab_part8 / ab_part16 where the shape allows it)
     int sq = 0, sk = 0, athr = 0;
-    int jmax = 0, nblkmax = 0, ntarget = 0;
+    int nblkmax = 0, ntarget = 0;
     // scratch
     dptr dscore = 0, dsel = 0, dhist = 0, dst = 0, dcnt = 0, dq8 = 0, dpart = 0, dflag = 0;
     size_t score_bytes = 0;
@@ -1215,6 +1232,14 @@ static AbMod* get_mod(AttCore* a) {
     if ((size_t)(sq + sk) * rl * 4 > 49152) die("attnb: indexer key of %d values (permuted %d) too large for the score tiles", d.idx_dim, rl);
     defs.push_back(strf("SQ=%d", sq));
     defs.push_back(strf("SK=%d", sk));
+    // ab_part8 needs whole waves for the per-head softmax, and room for the
+    // decoded rows alongside the logits. Use ab_part for smaller partial waves.
+    int jmax, nblkmax, ntarget;
+    attn_part_geometry(a, &jmax, &nblkmax, &ntarget);
+    const int p8t = d.heads * jmax / 4;
+    const bool tiled = attn_opts(a).fp8 && d.head_dim % 128 == 0 && d.heads % 8 == 0 &&
+                       jmax % 4 == 0 && (long long)jmax * d.head_dim <= 8192 && p8t % 32 == 0;
+    defs.push_back(strf("P8T=%d", tiled ? p8t : 0));
     // lists of the fused search: 2 x idx_topk entries, a power of two; position << LCAP must fit 32 bits for every position
     int lcap = 1;
     while ((1 << lcap) < 2 * d.idx_topk) lcap++;
@@ -1257,16 +1282,14 @@ static AbMod* get_mod(AttCore* a) {
         s->refine = function(mod, "ab_refine");
         if (d.idx_dim == 128 && arch() >= 80) { s->csq = MSQ_; s->csk = 8 * MKG_ * MWARPS_; s->cthr = 32 * MWARPS_; }     // the condition of CMMA
     }
-    s->part = function(mod, "ab_part");
     s->comb = function(mod, "ab_comb");
     s->sq = sq; s->sk = sk; s->athr = (sq / 4) * (sk / 4);
-    attn_part_geometry(a, &s->jmax, &s->nblkmax, &s->ntarget);
-    // the condition of PART8 in the source above
-    if (attn_opts(a).fp8 && d.head_dim % 128 == 0 && d.heads % 8 == 0 && s->jmax % 4 == 0 && s->jmax * d.head_dim <= 8192) {
-        const bool p16 = d.head_dim == 256 && d.heads == 16 && s->jmax == 32;             // PART16
+    s->nblkmax = nblkmax; s->ntarget = ntarget;
+    if (tiled) {
+        const bool p16 = d.head_dim == 256 && d.heads == 16 && jmax == 32;             // PART16
         s->part = function(mod, p16 ? "ab_part16" : "ab_part8");
-        s->part_thr = p16 ? 256 : d.heads * s->jmax / 4;
-    }
+        s->part_thr = p16 ? 256 : p8t;
+    } else s->part = function(mod, "ab_part");
     if (def_int(defs, "AT") != AT_THREADS || def_int(defs, "SBMAX") != SBMAX_) die("attnb: attn.cpp's AT / SBMAX changed");
     m[key] = s;
     return s;

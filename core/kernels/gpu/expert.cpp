@@ -14,7 +14,7 @@
 // cost decides whether they are memory-bound: with the fix-up decode (DEC 2) or the table decode (DEC 1) a call on ten
 // cold Nano experts takes 64-68 us, with the native decode (DEC 0) 52 us, i.e. ~770 GB/s net of the launch overhead.
 //
-// REQUIREMENT: the module must be compiled with IEEE subnormal support (NVRTC default). --use_fast_math / --ftz would
+// REQUIREMENT: the module must be compiled with IEEE subnormal support. Fast math / flush-to-zero would
 // turn the code 0.5 into 0 in the native decode; tests/t_gexpert.cpp would report it.
 #include "expert.h"
 #include "vram.h"
@@ -180,11 +180,11 @@ __device__ __forceinline__ void p1_body(const PairList& pl, const float* __restr
     }
 #endif
 }
-extern "C" __global__ void ex_p1a(PLPARAM, const float* __restrict__ r, float* __restrict__ g, float clamp) {
+extern "C" __global__ void __launch_bounds__(NW1 * 32) ex_p1a(PLPARAM, const float* __restrict__ r, float* __restrict__ g, float clamp) {
     __shared__ float red[R1 * NW1];
     p1_body(PLREF, r, g, clamp, true, red);
 }
-extern "C" __global__ void ex_p1u(PLPARAM, const float* __restrict__ r, float* __restrict__ g, float clamp) {
+extern "C" __global__ void __launch_bounds__(NW1 * 32) ex_p1u(PLPARAM, const float* __restrict__ r, float* __restrict__ g, float clamp) {
     __shared__ float red[R1 * NW1];
     p1_body(PLREF, r, g, clamp, false, red);
 }
@@ -193,7 +193,7 @@ extern "C" __global__ void ex_p1u(PLPARAM, const float* __restrict__ r, float* _
 // One thread block = R2 output rows of one batch row, with PL2 "pair lanes" of NW2 warps each: lane q evaluates the
 // pairs p0 + q, p0 + q + PL2, ... of that batch row (so the pairs of a row are read concurrently, not one after the
 // other), every warp accumulates weight * row sum in its own column of `red`, and one final pass adds the columns.
-extern "C" __global__ void ex_p2(PLPARAM, const float* __restrict__ g, float* __restrict__ z) {
+extern "C" __global__ void __launch_bounds__(PL2 * NW2 * 32) ex_p2(PLPARAM, const float* __restrict__ g, float* __restrict__ z) {
     __shared__ float red[R2 * PL2 * NW2];
     const PairList& pl = PLREF;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -322,8 +322,22 @@ __device__ __forceinline__ float act_c(float z, float tc, float clamp) {
     const float cc = __fmul_rn(t, clamp);
     return __fmul_rn(cc, cc);
 }
-__device__ __forceinline__ u64 ey_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
-__device__ __forceinline__ uint4 ey_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
+// One cache policy per thread on CUDA; on HIP the same aligned 16-byte load needs no policy.
+struct W1Load {
+#ifndef NC_HIP
+    u64 policy;
+    __device__ __forceinline__ W1Load() { asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy)); }
+#endif
+    __device__ __forceinline__ uint4 operator()(const unsigned char* q) const {
+#ifdef NC_HIP
+        return *(const uint4*)q;
+#else
+        uint4 v;
+        asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(policy));
+        return v;
+#endif
+    }
+};
 
 )KS"
 static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ void __launch_bounds__(32) ey_p1(PLARG(PairListY), const float* __restrict__ r, float* __restrict__ g, float tc, float clamp) {
@@ -334,13 +348,13 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
     const unsigned char* W = (const unsigned char*)pl.rec[p];
     const unsigned char* S = W + W1S_OFF;
     const bool active = lane < NB1;
-#if W2PRE
+#if W2PRE && !defined(NC_HIP)
     {   // the pair's W2 and its scales, which phase 2 reads next: this block's share of the 32-byte sectors, into the L2
         const u32 nl = (u32)((REC_BYTES - W2_OFF) / 32);
         for (u32 i = (u32)rg * 32u + lane; i < nl; i += NBLK1 * 32u) asm volatile("prefetch.global.L2 [%0];" :: "l"(W + W2_OFF + 32ull * i));
     }
 #endif
-    const u64 pol = ey_ef_pol();
+    const W1Load load{};
 #if FAST_Q8
     int dE[4], dO[4];
     float hs = 0.0f;
@@ -402,7 +416,7 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
     if (active) {
         for (int u = 0; u < RU1; ++u) {
             const size_t row = (size_t)(r0 + min(u, rn - 1));
-            wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+            wn[u] = load(W + row * (LATENT / 2) + 16 * lane);
             wsn[u] = S[row * NB1 + lane];
         }
     }
@@ -415,12 +429,12 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
                 wa[u] = wn[u]; ws[u] = wsn[u];
                 const size_t row = (size_t)(r0 + min(rl + RU1 + u, rn - 1));
                 if (rl + RU1 < rn) {
-                    wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+                    wn[u] = load(W + row * (LATENT / 2) + 16 * lane);
                     wsn[u] = S[row * NB1 + lane];
                 }
 #else
                 const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
-                wa[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+                wa[u] = load(W + row * (LATENT / 2) + 16 * lane);
                 ws[u] = S[row * NB1 + lane];
 #endif
             }
@@ -545,7 +559,7 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
     const unsigned char* S = W + W1S_OFF;
     const bool active = lane < NB1;
     const bool use[2] = {pl.out[0][p] >= 0, pl.out[1][p] >= 0};
-    const u64 pol = ey_ef_pol();
+    const W1Load load{};
 #if FAST_Q8
     int dE[2][4], dO[2][4];
     float hs[2] = {0.0f, 0.0f};
@@ -608,7 +622,7 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
     if (active)
         for (int u = 0; u < RU1; ++u) {
             const size_t row = (size_t)(r0 + min(u, rn - 1));
-            wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+            wn[u] = load(W + row * (LATENT / 2) + 16 * lane);
             wsn[u] = S[row * NB1 + lane];
         }
 #endif
@@ -620,12 +634,12 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
                 wa[u] = wn[u]; ws[u] = wsn[u];
                 const size_t row = (size_t)(r0 + min(rl + RU1 + u, rn - 1));
                 if (rl + RU1 < rn) {
-                    wn[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+                    wn[u] = load(W + row * (LATENT / 2) + 16 * lane);
                     wsn[u] = S[row * NB1 + lane];
                 }
 #else
                 const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
-                wa[u] = ey_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+                wa[u] = load(W + row * (LATENT / 2) + 16 * lane);
                 ws[u] = S[row * NB1 + lane];
 #endif
             }
@@ -749,8 +763,6 @@ struct BatchListG {
     u64 rec[MAXU_G];
     short gidx[MAXB_G][MAXU_G];   // activation row in g[] for (input m, unique expert p), -1 if unused
 };
-__device__ __forceinline__ u64 ex_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
-__device__ __forceinline__ uint4 ex_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
 
 extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const float* __restrict__ r, int rstride, int B,
                                                        float* __restrict__ g, float tc, float clamp) {
@@ -760,7 +772,7 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
     const unsigned char* W = (const unsigned char*)pl.rec[p];
     const unsigned char* S = W + W1S_OFF;
     const bool active = lane < NB1;
-    const u64 pol = ex_ef_pol();
+    const W1Load load{};
 
     int act_m[MAXB_G];
     int n_act = 0;
@@ -807,7 +819,7 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
         if (active) {
             for (int u = 0; u < RU1; ++u) {
                 const size_t row = (size_t)(r0 + min(rl + u, rn - 1));
-                wa[u] = ex_ld4_ef(W + row * (LATENT / 2) + 16 * lane, pol);
+                wa[u] = load(W + row * (LATENT / 2) + 16 * lane);
                 ws[u] = S[row * NB1 + lane];
             }
         }
@@ -1020,13 +1032,25 @@ typedef unsigned long long u64;
 extern "C" __global__ void ey_gate(const u32* bell, u32 want, u32 limit_us, const u32* src, u32* dst, u32* res) {
     __shared__ u32 ok;
     if (threadIdx.x == 0) {
+#ifdef NC_HIP
+        const u64 a = nc_time_ns();
+#else
         u64 a, b; u32 v;
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(a));
+#endif
         ok = 1u;
         for (;;) {
+#ifdef NC_HIP
+            const u32 v = nc_load_acquire(bell);
+#else
             asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(bell) : "memory");
+#endif
             if ((int)(v - want) >= 0) break;
+#ifdef NC_HIP
+            const u64 b = nc_time_ns();
+#else
             asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(b));
+#endif
             if (b - a > 1000ull * limit_us) { ok = 0u; break; }
             __nanosleep(64);
         }
@@ -1034,11 +1058,19 @@ extern "C" __global__ void ey_gate(const u32* bell, u32 want, u32 limit_us, cons
     __syncthreads();
     for (int i = threadIdx.x; i < (PAIR ? 8 : 4) * MAXP; i += blockDim.x) {
         u32 v = i < 3 * MAXP || (i >= 4 * MAXP && i < 6 * MAXP) ? 0u : 0xFFFFFFFFu;      // PairListC with every out = -1, PairListG too
+#ifdef NC_HIP
+        if (ok) v = nc_load_relaxed(src + i);
+#else
         if (ok) asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(src + i) : "memory");
+#endif
         dst[i] = v;
     }
     __syncthreads();
+#ifdef NC_HIP
+    if (threadIdx.x == 0) nc_store_release(res, 2u * want + (ok ? 0u : 1u));
+#else
     if (threadIdx.x == 0) asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(res), "r"(2u * want + (ok ? 0u : 1u)) : "memory");
+#endif
 }
 )KS";
 

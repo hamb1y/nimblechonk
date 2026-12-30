@@ -56,21 +56,14 @@ __device__ __forceinline__ float nib(u32 w, int k) {
 #endif
 }
 
+#if !defined(NC_HIP) && TC_PEXP && __CUDA_ARCH__ >= 800 && !DECODED && BUG == 0
 typedef unsigned short u16;
 
 __device__ __forceinline__ u32 f32x2_to_bf16x2_rn(float lo, float hi) {
-#if __CUDA_ARCH__ >= 800
     u32 h2;
     asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(lo), "f"(hi));
     return h2;
-#else
-    u32 a = __float_as_uint(lo) + 0x7FFFu + ((__float_as_uint(lo) >> 16) & 1u);
-    u32 b = __float_as_uint(hi) + 0x7FFFu + ((__float_as_uint(hi) >> 16) & 1u);
-    return (a >> 16) | (b & 0xFFFF0000u);
-#endif
 }
-
-#if TC_PEXP && __CUDA_ARCH__ >= 800 && !DECODED && BUG == 0
 __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     u32 a0, u32 a1, u32 a2, u32 a3,
@@ -392,14 +385,14 @@ __device__ __forceinline__ void sgemm(const Tile* __restrict__ tiles, const floa
     constexpr int RG = 4, KPW = 4;                       // groups of 2 rows per warp; units of a step a warp decodes
     __shared__ __align__(16) u32 Bs[2][32][128];
     __shared__ __align__(16) float As[8 * RG][32][2];
-    __shared__ int sFull;
+    __shared__ int sFull[2];                            // stage writes the next buffer while other waves read this one
     const Tile tl = tiles[blockIdx.y];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, n0 = blockIdx.x * 256 + lane * 8, row = warp * 2;      // group g: rows row + 16 g, + 1
     const bool bok = n0 < LATENT;
     const unsigned char* bc = (const unsigned char*)tl.rec + (u64)W2_OFF + (bok ? n0 / 2 : 0);       // codes  [HIDDEN][LATENT / 2]
     const unsigned char* bs = (const unsigned char*)tl.rec + (u64)W2S_OFF + (bok ? n0 : 0);          // scales [HIDDEN / 32][LATENT]
     const float* ap = H + (size_t)(tl.row0 - hoff + (row < tl.nrows ? row : 0)) * HIDDEN + lane;
-    if (tid == 0) sFull = 0;
+    if (tid < 2) sFull[tid] = 0;
     u32 rb[KPW]; uint2 rs; float ra[RG][2], av[RG][2]; u32 mask[RG];
     auto gload = [&](int k0) {
 #pragma unroll
@@ -419,7 +412,7 @@ __device__ __forceinline__ void sgemm(const Tile* __restrict__ tiles, const floa
 #if BUG == 2
             fa[j] = __uint_as_float(min(s + 127u, 254u) << 23);
 #else
-            if (s > 128u) { big = true; fa[j] = __uint_as_float(((s >> 1) + 127u) << 23); fb[j] = __uint_as_float((s - (s >> 1) + 126u) << 23); if (s > 250u) sFull = 1; }
+            if (s > 128u) { big = true; fa[j] = __uint_as_float(((s >> 1) + 127u) << 23); fb[j] = __uint_as_float((s - (s >> 1) + 126u) << 23); if (s > 250u) atomicExch(&sFull[b], 1); }
 #endif
         }
 #pragma unroll
@@ -450,10 +443,11 @@ __device__ __forceinline__ void sgemm(const Tile* __restrict__ tiles, const floa
     __syncthreads();
     stage(0);
     if (32 < HIDDEN) gload(32);
+    bool full = false;
     for (int k0 = 0; k0 < HIDDEN; k0 += 32) {
         __syncthreads();                                 // step k0 is in its buffer, and nobody reads the other one any more
         const int b = (k0 >> 5) & 1;
-        const bool full = sFull != 0;
+        full |= sFull[b] != 0;
         u32 m[RG];
 #pragma unroll
         for (int g = 0; g < RG; ++g) { m[g] = full ? 0xffffffffu : mask[g]; *(float2*)&As[warp * RG + g][lane][0] = make_float2(av[g][0], av[g][1]); }
@@ -461,6 +455,7 @@ __device__ __forceinline__ void sgemm(const Tile* __restrict__ tiles, const floa
             stage(b ^ 1);
             if (k0 + 64 < HIDDEN) gload(k0 + 64);
         }
+        __syncwarp();                                   // each wave reads activation pairs written by its other lanes
 #pragma unroll
         for (int g = 0; g < RG; ++g) {
             u32 mm = m[g];
@@ -502,7 +497,7 @@ struct Recs { u64 rec[FLIPN]; };
 // How far each expert is from being routed, over the rows of a micro-batch: out[e] = max over the rows of (key of e - the
 // row's K-th largest key), in steps of 2^-20 (pexp_margins). One block per row, one thread per expert; the K-th key is found
 // bit by bit on the keys taken as ordered integers.
-extern "C" __global__ void px_marg(const float* __restrict__ lg, const float* __restrict__ bias, int* __restrict__ out, int E, int K, int score) {
+extern "C" __global__ void __launch_bounds__(1024) px_marg(const float* __restrict__ lg, const float* __restrict__ bias, int* __restrict__ out, int E, int K, int score) {
     const int e = threadIdx.x;
     float k = 0.0f;
     unsigned u = 0;
@@ -684,7 +679,7 @@ static Module* pexp_module(int latent, int hidden, int mode, int bug) {
     const size_t w2s_off = w2_off + (size_t)latent * (hidden / 2);
     const GpuKernelProfile& prof = kernel_profile();
     const char* env_tc = getenv("NC_PREFILL_TC");
-    const int tc_on = (env_tc && env_tc[0] == '0') ? 0 : prof.pexp_tc_default;
+    const int tc_on = !prof.has_tc_bf16 || (env_tc && env_tc[0] == '0') ? 0 : prof.pexp_tc_default;
     std::vector<std::string> defs = {strf("LATENT=%d", latent), strf("HIDDEN=%d", hidden), strf("W1S_OFF=%zuull", w1s_off),
                                      strf("W2_OFF=%zuull", w2_off), strf("W2S_OFF=%zuull", w2s_off),
                                      strf("DECODED=%d", mode == 1 ? 1 : 0), strf("BUG=%d", bug), strf("FLIPN=%d", FLIPN),

@@ -381,17 +381,12 @@ struct Prefill::Impl {
     std::unique_lock<std::mutex> rlock() { return iot.joinable() ? std::unique_lock<std::mutex>(rmu) : std::unique_lock<std::mutex>(); }
     void io_kick() { if (kick) SetEvent(kick); }
     void io_start() {
-        typedef int(__stdcall * Ctx)(void*);
-        const HMODULE dll = GetModuleHandleA("nvcuda.dll");
-        const Ctx get = dll ? (Ctx)(void*)GetProcAddress(dll, "cuCtxGetCurrent") : nullptr, set = dll ? (Ctx)(void*)GetProcAddress(dll, "cuCtxSetCurrent") : nullptr;
-        void* ctx = nullptr;
-        if (!get || !set || get(&ctx) || !ctx) return;          // the pass's thread serves the reads itself
         kick = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!kick) return;
         io_quit = false;
-        iot = std::thread([this, set, ctx] {
+        iot = std::thread([this] {
             nc_platform_unpin_thread();
-            if (set(ctx)) die("prefill: the I/O thread cannot use the CUDA context");
+            gpu::use_context();     // stage on the pass's copy stream; pexp_stage orders reuse with per-slot events
             std::unique_lock<std::mutex> lk(rmu);
             while (!io_quit) {
                 const u64 n0 = handed;

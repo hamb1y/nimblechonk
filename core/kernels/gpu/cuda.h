@@ -1,4 +1,6 @@
-// cuda.h — minimal CUDA access for the engine, with no CUDA toolkit installed:
+// cuda.h — GPU access for the engine. NC_HIP uses ROCm's HIP runtime and HIPRTC on gfx1030 wave32;
+// the NVRTC path argument is ignored and set_kernel_cache configures the COMGR cache instead.
+// The default CUDA backend needs no installed CUDA toolkit:
 //   * the driver API is loaded dynamically from nvcuda.dll (ships with the NVIDIA driver),
 //   * kernels are CUDA C++ source strings compiled at run time by NVRTC (nvrtc64_*.dll) for the device's arch.
 // One process-wide context on device 0. All launches go to the default stream and are ASYNCHRONOUS:
@@ -39,7 +41,7 @@ inline std::string arch_error(const char* name, int major, int minor) {
     return strf("this graphics card is too old for ChonkStream: %s has compute capability %d.%d, and 8.0 or higher is needed (GeForce RTX 30 series, "
                 "RTX A series, or newer). A newer driver does not help", name, major, minor);
 }
-int arch();                       // compute capability of the card, major * 10 + minor (12 x 10 = 120 for sm_120)
+int arch();                       // CUDA compute capability, major * 10 + minor (120 for sm_120); 0 on HIP
 
 // Device loss. A sticky CUDA error (launch failure, illegal address, device removed or reset, ...) leaves the context
 // unusable: every later call fails too. is_device_lost_error() names those codes. When a handler is installed (nc serve),

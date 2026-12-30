@@ -262,14 +262,26 @@ extern "C" __global__ void h4(const unsigned char* __restrict__ HP, const u32* _
 }
 // the pieces of cert_pieces_asked: one thread waits for the host's word, then h4 for the thread blocks of these pieces
 extern "C" __global__ void h4w(const u64* word, u32 want, u32* what, u64 limit_ns, u32* late) {
-    u64 a, b, v;
     u32 r = 0u;
+#ifdef NC_HIP
+    const u64 a = nc_time_ns();
+#else
+    u64 a, b, v;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(a));
+#endif
     for (;;) {
+#ifdef NC_HIP
+        const u64 v = nc_load_acquire(word);
+#else
         asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(word) : "memory");
+#endif
         if ((u32)(v >> 32) == want) { r = (u32)v; break; }
+#ifdef NC_HIP
+        if (nc_time_ns() - a > limit_ns) { nc_store_release(late, 1u); break; }
+#else
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(b));
         if (b - a > limit_ns) { asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(late), "r"(1u) : "memory"); break; }
+#endif
         __nanosleep(200);
     }
     *(volatile u32*)what = r;

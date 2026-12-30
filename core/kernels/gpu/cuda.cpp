@@ -7,6 +7,7 @@
 #include <vector>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <stdlib.h>
 
@@ -81,7 +82,6 @@ static std::string g_arch = "sm_120";
 static int g_cc = 0;
 static size_t g_total = 0;
 static CUcontext g_ctx = nullptr;
-static thread_local bool g_side = false;           // use_context() was called on this thread
 
 template <class T> static void bind(HMODULE h, const char* n, T& fp) {
     fp = (T)(void*)GetProcAddress(h, n);
@@ -295,6 +295,22 @@ void init(const char* nvrtc_dll) {
     g_init = true;
 }
 
+static double allocation_clock_ms() {
+    LARGE_INTEGER c, f;
+    QueryPerformanceCounter(&c);
+    QueryPerformanceFrequency(&f);
+    return (double)c.QuadPart * (1e3 / (double)f.QuadPart);
+}
+static float probe_ms(Event a, Event b) {
+    float ms = 0;
+    if (cuEventSynchronize(b) || cuEventElapsedTime(&ms, a, b)) return 0;
+    return ms;
+}
+static void driver_launch(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
+    ck(cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared_bytes, g_cur, args, nullptr), "cuLaunchKernel");
+}
+#include "runtime_common.inl"
+
 bool is_init() { return g_init; }
 void use_context() {
     NC_CHECK(g_init, "gpu::init() not called");
@@ -312,34 +328,13 @@ std::string pci_bus_id() {
     return f && f(b, sizeof b, 0) == 0 ? b : "";
 }
 
-// what this process holds (vram.h)
-static std::mutex g_held_mu;
-static std::unordered_map<dptr, size_t> g_held;
-static std::atomic<u64> g_held_bytes{0};
-static std::atomic<double> g_held_ms{0};
-u64 device_bytes() { return g_held_bytes.load(); }
-double device_alloc_ms() { return g_held_ms.load(); }
-static void held_add(size_t bytes) {
-    LARGE_INTEGER c, f;
-    QueryPerformanceCounter(&c);
-    QueryPerformanceFrequency(&f);
-    g_held_bytes += bytes;
-    g_held_ms.store((double)c.QuadPart * (1e3 / (double)f.QuadPart));
-}
-void device_note(long long bytes) { if (bytes >= 0) held_add((size_t)bytes); else g_held_bytes -= (u64)-bytes; }
 
 dptr try_alloc(size_t bytes) {
     dptr p = 0;
     CUresult r = cuMemAlloc_v2(&p, bytes ? bytes : 16);
     if (r && is_device_lost_error(r)) ck(r, "cuMemAlloc_v2");
     if (r) return 0;
-    { std::lock_guard<std::mutex> g(g_held_mu); g_held[p] = bytes; }
-    held_add(bytes);
-    return p;
-}
-dptr alloc(size_t bytes) {
-    const dptr p = try_alloc(bytes);
-    if (!p) die("GPU out of memory: wanted %.1f MB, %.1f MB free", bytes / 1e6, mem_free() / 1e6);
+    track_allocation(p, bytes);
     return p;
 }
 // (graph_cut: launches held for a graph go to their stream before anything else does, graph.h)
@@ -347,9 +342,7 @@ void release(dptr p) {
     graph_cut();
     if (!p) return;
     CK(cuMemFree_v2(p));
-    std::lock_guard<std::mutex> g(g_held_mu);
-    auto it = g_held.find(p);
-    if (it != g_held.end()) { g_held_bytes -= it->second; g_held.erase(it); }
+    forget_allocation(p);
 }
 // current stream 0: the original driver calls, unchanged; another current stream: the same contract on that stream (cuda.h)
 void upload(dptr dst, const void* src, size_t bytes) {
@@ -438,27 +431,9 @@ struct CompileCwd {                              // sets the fixed folder for on
     CompileCwd& operator=(const CompileCwd&) = delete;
 };
 
-static std::mutex g_ksrc_mu;
-static u64 g_ksrc_hash = 0xCBF29CE484222325ull;
-u64 kernel_source_hash() { std::lock_guard<std::mutex> lk(g_ksrc_mu); return g_ksrc_hash; }
-
-static std::atomic<SideRule> g_side_rule{SideRule::cached_only};
-static thread_local double g_side_sec = 0;        // spent here by this thread: about 1 s for all modules of the pass when they are cached
-void set_side_rule(SideRule r) { g_side_rule.store(r); }
-void side_wait() {
-    if (!g_side) return;
-    while (g_side_rule.load() == SideRule::cached_only && g_side_sec > 2.0) Sleep(5);
-    if (g_side_rule.load() == SideRule::stop) throw SideStopped();
-}
-
 Module* compile(const char* name, const char* source, const std::vector<std::string>& defines) {
-    NC_CHECK(g_init, "gpu::init() not called");
-    if (g_side && g_side_rule.load() == SideRule::stop) throw SideStopped();
     Timer t_all;
-    if (!g_side) {
-        std::lock_guard<std::mutex> lk(g_ksrc_mu);
-        for (const unsigned char* p = (const unsigned char*)source; *p; p++) g_ksrc_hash = (g_ksrc_hash ^ *p) * 0x100000001B3ull;
-    }
+    begin_compile(source);
     nvrtcProgram prog;
     if (nvrtcCreateProgram(&prog, source, name, 0, nullptr, nullptr)) die("nvrtcCreateProgram failed for %s", name);
     std::vector<std::string> opts = {"--gpu-architecture=" + g_arch, "--std=c++17", "-default-device"};
@@ -487,112 +462,15 @@ Module* compile(const char* name, const char* source, const std::vector<std::str
     Module* m = new Module;
     m->name = name;
     ck(cuModuleLoadDataEx(&m->mod, ptx.data(), 0, nullptr, nullptr), name);
-    device_note(0);
-    if (g_side) g_side_sec += t_all.sec();
+    end_compile(t_all);
     return m;
-}
-
-// ---- kernel probe (cuda.h kprobe_bytes; measurement only, NC_KPROBE=1)
-struct KpRec { void* f; void* e0; void* e1; u64 bytes; u32 thr; };
-struct KpAgg { u64 n = 0; double ms = 0, ms_max = 0; u64 bytes = 0; u32 thr = 0; };
-static int g_kp = -1;                                       // -1: environment not read yet
-static std::mutex g_kp_mu;
-static std::vector<KpRec>* g_kp_pend = nullptr;
-static std::vector<void*>* g_kp_free = nullptr;
-static std::vector<std::pair<void*, std::string>>* g_kp_names = nullptr;
-static std::vector<std::pair<void*, KpAgg>>* g_kp_agg = nullptr;
-static thread_local u64 g_kp_bytes = 0;
-void kprobe_bytes(u64 n) { g_kp_bytes = n; }
-static const char* kp_name(void* f) {
-    for (auto& p : *g_kp_names) if (p.first == f) return p.second.c_str();
-    return "?";
-}
-static void kp_drain() {                                    // caller holds g_kp_mu
-    if (g_kp_pend->empty()) return;
-    cuEventSynchronize(g_kp_pend->back().e1);
-    for (const KpRec& r : *g_kp_pend) {
-        float ms = 0;
-        if (cuEventElapsedTime(&ms, r.e0, r.e1)) ms = 0;
-        KpAgg* a = nullptr;
-        for (auto& p : *g_kp_agg) if (p.first == r.f) { a = &p.second; break; }
-        if (!a) { g_kp_agg->push_back({r.f, KpAgg()}); a = &g_kp_agg->back().second; }
-        a->n++; a->ms += ms; a->ms_max = std::max(a->ms_max, (double)ms); a->bytes += r.bytes; a->thr = r.thr;
-        g_kp_free->push_back(r.e0); g_kp_free->push_back(r.e1);
-    }
-    g_kp_pend->clear();
-}
-static void kp_report() {
-    std::lock_guard<std::mutex> lk(g_kp_mu);
-    kp_drain();
-    double tot = 0;
-    for (auto& p : *g_kp_agg) tot += p.second.ms;
-    fprintf(stderr, "kprobe: %zu kernel entry points, %.3f ms of GPU time in total\n", g_kp_agg->size(), tot);
-    fprintf(stderr, "kprobe: %-34s %9s %11s %9s %9s %13s %8s %9s\n", "kernel", "calls", "total ms", "mean us", "max us", "bytes/call", "GB/s", "threads");
-    std::vector<std::pair<void*, KpAgg>> v(*g_kp_agg);
-    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
-    for (auto& p : v) {
-        const KpAgg& a = p.second;
-        fprintf(stderr, "kprobe: %-34s %9llu %11.3f %9.2f %9.1f %13.0f %8.1f %9u\n", kp_name(p.first), (unsigned long long)a.n, a.ms,
-                1000.0 * a.ms / (double)a.n, 1000.0 * a.ms_max, (double)a.bytes / (double)a.n, a.ms > 0 ? (double)a.bytes / (a.ms * 1e6) : 0.0, a.thr);
-    }
-}
-static bool kp_on() {
-    if (g_kp < 0) {
-        const char* e = getenv("NC_KPROBE");
-        g_kp = (e && e[0] == '1' && g_async_ok) ? 1 : 0;
-        if (g_kp) {
-            g_kp_pend = new std::vector<KpRec>(); g_kp_free = new std::vector<void*>();
-            g_kp_agg = new std::vector<std::pair<void*, KpAgg>>();
-            if (!g_kp_names) g_kp_names = new std::vector<std::pair<void*, std::string>>();
-            atexit(kp_report);
-            fprintf(stderr, "kprobe: on (timing events around every kernel launch: measurement only, slower host)\n");
-        }
-    }
-    return g_kp == 1;
-}
-bool kprobe_active() { return kp_on(); }
-static void* kp_event() {
-    if (g_kp_free->empty()) { void* e = nullptr; CK(cuEventCreate(&e, 0)); return e; }
-    void* e = g_kp_free->back(); g_kp_free->pop_back(); return e;
 }
 
 Fn function(Module* m, const char* entry) {
     void* f = nullptr;
     CUresult r = cuModuleGetFunction(&f, m->mod, entry);
     if (r) die("kernel entry '%s' not found in module %s (CUDA error %d)", entry, m->name.c_str(), r);
-    {
-        std::lock_guard<std::mutex> lk(g_kp_mu);              // names for the kernel probe (cheap: a few hundred entries)
-        if (!g_kp_names) g_kp_names = new std::vector<std::pair<void*, std::string>>();
-        g_kp_names->push_back({f, m->name + ":" + entry});
-    }
-    return f;
-}
-
-static u64 g_launches = 0;          // kernel launches of the process, for the engine's statistics
-u64 launch_count() { return g_launches; }
-
-void launch(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
-    g_launches++;
-    if (graph_take(f, gx, gy, gz, bx, by, bz, shared_bytes, args)) return;
-    launch_now(f, gx, gy, gz, bx, by, bz, shared_bytes, args);
-}
-void launch_now(Fn f, u32 gx, u32 gy, u32 gz, u32 bx, u32 by, u32 bz, u32 shared_bytes, void** args) {
-    if (g_kp != 0 && kp_on()) {                             // kernel probe (measurement only)
-        std::lock_guard<std::mutex> lk(g_kp_mu);
-        void* e0 = kp_event();
-        void* e1 = kp_event();
-        CK(cuEventRecord(e0, g_cur));
-        CUresult r = cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared_bytes, g_cur, args, nullptr);
-        if (r) ck(r, "cuLaunchKernel");
-        CK(cuEventRecord(e1, g_cur));
-        g_kp_pend->push_back({f, e0, e1, g_kp_bytes, gx * gy * gz * bx * by * bz});
-        g_kp_bytes = 0;
-        if (g_kp_pend->size() >= 4096) kp_drain();
-        return;
-    }
-    g_kp_bytes = 0;
-    CUresult r = cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared_bytes, g_cur, args, nullptr);
-    if (r) ck(r, "cuLaunchKernel");
+    return named_function(f, m, entry);
 }
 
 } // namespace nc::gpu
@@ -745,8 +623,6 @@ bool stream_done(Stream s) {
     ck(r, "cuStreamQuery");
     return true;
 }
-void flush(Stream s) { (void)stream_done(s); }
-void flush() { (void)stream_done(g_cur); }
 
 Event event_create(bool blocking_sync, bool timing) {
     need_async("event_create");
@@ -757,7 +633,6 @@ Event event_create(bool blocking_sync, bool timing) {
 }
 void event_destroy(Event e) { if (e) { need_async("event_destroy"); CK(cuEventDestroy_v2(e)); } }
 void record(Event e, Stream s) { need_async("record"); graph_cut(); CK(cuEventRecord(e, s)); }
-void record(Event e) { record(e, g_cur); }
 bool event_done(Event e) {
     need_async("event_done");
     graph_cut();
@@ -767,17 +642,6 @@ bool event_done(Event e) {
     return true;
 }
 void event_wait(Event e) { need_async("event_wait"); graph_cut(); CK(cuEventSynchronize(e)); }
-u64 event_spin(Event e, double timeout_s) {
-    need_async("event_spin");
-    u64 n = 0;
-    Timer t;
-    for (;;) {
-        n++;
-        if (event_done(e)) return n;
-        if ((n & 1023) == 0 && t.sec() > timeout_s) die("event_spin: event not complete after %.1f s (never flushed / recorded?)", timeout_s);
-        _mm_pause();
-    }
-}
 void stream_wait(Stream s, Event e) { need_async("stream_wait"); graph_cut(); CK(cuStreamWaitEvent(s, e, 0)); }
 float event_ms(Event a, Event b) { need_async("event_ms"); float ms = 0; CK(cuEventElapsedTime(&ms, a, b)); return ms; }
 
@@ -791,8 +655,6 @@ void download_async(void* dst, dptr src, size_t bytes, Stream s) {
     graph_cut();
     if (bytes) CK(cuMemcpyDtoHAsync_v2(dst, src, bytes, s));
 }
-void upload_async(dptr dst, const void* src, size_t bytes) { upload_async(dst, src, bytes, g_cur); }
-void download_async(void* dst, dptr src, size_t bytes) { download_async(dst, src, bytes, g_cur); }
 
 void* alloc_mapped(size_t bytes, dptr* dev, bool write_combined) {
     need_async("alloc_mapped");
@@ -811,63 +673,4 @@ bool host_register(void* p, size_t bytes) {
 }
 void host_unregister(void* p) { CK(cuMemHostUnregister(p)); }
 
-static thread_local dptr g_run_if = 0;
-void set_run_if(dptr p) { g_run_if = p; }
-dptr run_if() { return g_run_if; }
-
-u64 spin_u32(const volatile u32* p, u32 value, double timeout_s) {
-    graph_cut();
-    u64 n = 0;
-    Timer t;
-    for (;;) {
-        n++;
-        if (*p == value) { std::atomic_thread_fence(std::memory_order_acquire); return n; }
-        if ((n & 4095) == 0 && t.sec() > timeout_s) die("spin_u32: flag is %u, expected %u after %.1f s", *p, value, timeout_s);
-        _mm_pause();
-    }
-}
-
-} // namespace nc::gpu
-
-// ---- weight run-ahead (cuda.h)
-namespace nc::gpu {
-AheadTune ahead_tune;
-static thread_local AheadArg g_ahead{};
-static thread_local int g_ahead_n = 0;
-void run_ahead(dptr p, size_t bytes) {
-    if (!p || g_ahead_n >= kAheadRanges) return;
-    size_t have = 0;
-    for (int i = 0; i < g_ahead_n; i++) have += (size_t)g_ahead.n[i] * 32;
-    bytes = std::min(bytes, have < kAheadMaxBytes ? kAheadMaxBytes - have : 0);
-    if (bytes < 32) return;
-    g_ahead.p[g_ahead_n] = p & ~(dptr)31;
-    g_ahead.n[g_ahead_n++] = (u32)(bytes / 32);             // whole sectors inside the range
-}
-bool ahead_pending() { return g_ahead_n > 0; }
-int ahead_take(AheadArg* a, int grid, int threads) {
-    memset(a, 0, sizeof *a);
-    if (!g_ahead_n) return 0;
-    *a = g_ahead;
-    size_t lines = 0;
-    for (int i = 0; i < g_ahead_n; i++) lines += g_ahead.n[i];
-    g_ahead = AheadArg{};
-    g_ahead_n = 0;
-    a->first = grid;
-    a->blocks = (int)std::max<size_t>(1, std::min<size_t>((size_t)std::max(1, ahead_tune.blocks), (lines + (size_t)threads - 1) / (size_t)threads));
-    a->loads = std::max(1, ahead_tune.loads);
-    return a->blocks;
-}
-const char* const AHEAD_KSRC = R"KS(
-struct AheadArg { unsigned long long p[4]; unsigned n[4]; int first, blocks, loads, pad; };
-__device__ __forceinline__ bool ahead_block(const AheadArg& a) {
-    if ((int)blockIdx.x < a.first) return false;
-    unsigned i = (blockIdx.x - a.first) * blockDim.x + threadIdx.x;
-    const unsigned step = a.blocks * blockDim.x;
-    for (int r = 0; r < 4; ++r) {
-        for (; i < a.n[r]; i += step) asm volatile("prefetch.global.L2 [%0];" :: "l"(a.p[r] + 32ull * i));
-        i -= a.n[r];
-    }
-    return true;
-}
-)KS";
 } // namespace nc::gpu

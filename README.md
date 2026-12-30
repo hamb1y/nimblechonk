@@ -18,6 +18,8 @@
 
 ### One-Line Install (Linux)
 
+> **CUDA is the default.** The installer and performance figures below are for NVIDIA. For the experimental Linux HIP backend, see [AMD Radeon RX 6800](#amd-radeon-rx-6800).
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh | bash
 ```
@@ -84,6 +86,47 @@ curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh 
 - **Arch:** `sudo pacman -S base-devel cmake ninja git liburing libpng libjpeg-turbo libwebp`
 - **Ubuntu/Debian:** `sudo apt install build-essential cmake ninja-build git liburing-dev libpng-dev libjpeg-dev libwebp-dev`
 - **Fedora:** `sudo dnf install gcc-c++ cmake ninja-build git liburing-devel libpng-devel libjpeg-turbo-devel libwebp-devel`
+
+### AMD Radeon RX 6800
+
+Build from the repository root instead of using the one-line installer. Keep the CPU and Linux build prerequisites above, but replace the NVIDIA driver requirement with `amdgpu` and ROCm 7.2.4 (HIP development headers, `libamdhip64`, `libhiprtc` and device libraries). Your user needs access to `/dev/kfd` and the GPU's `/dev/dri/renderD*` node.
+
+**Single-device check:** `rocminfo` should list the RX 6800 as `gfx1030`. The HIP backend uses device 0 and checks for `gfx1030` with wave32 at startup. On a multi-GPU system, set `HIP_VISIBLE_DEVICES` to the RX 6800's index before running the checks or the engine.
+
+```bash
+export ROCM_PATH=/opt/rocm  # change for a nonstandard or versioned ROCm installation
+cmake -S . -B build-hip -G Ninja -DNC_HIP=ON
+cmake --build build-hip -j6 --target nimblechonk t_hip t_hip_kernels \
+    t_hip_attention t_hip_head t_hip_state t_radix_kv
+
+# Offline checks: real GPU, no checkpoint or model download
+./build-hip/t_hip
+./build-hip/t_hip_kernels
+./build-hip/t_hip_attention
+./build-hip/t_hip_head
+./build-hip/t_hip_state
+./build-hip/t_radix_kv
+```
+
+**Model setup:** Default MTP decoding has run on the RX 6800 with the Mistral 5 Nano Base MXFP4 model. Point `--ckpt` at the complete local `.ncxmodel` **directory**, including `manifest.ncxmodel`, `dense.safetensors`, `tekken.json` and `experts2.ncx`. If you don't already have the bundle, download it with the Hugging Face CLI (`hf`) before running offline:
+
+```bash
+model="$HOME/models/nemochonk-nano-base-mxfp4.ncxmodel"
+hf download Hamb1y/NemoChonk-Nano-95B-A7B-Base-NCX --local-dir "$model"
+
+# Short run and local server with the default speculation settings
+./build-hip/nimblechonk bench --offline --ckpt "$model" --ctx 4096 --tokens 16 --repeat 1
+./build-hip/nimblechonk serve --offline --ckpt "$model" --ctx 4096 --host 127.0.0.1 --port 4001
+```
+
+`--mtp-spec off` alone leaves draft-head speculation enabled by default (`core.draft_head: true`). For a **non-speculative baseline**, disable MTP, the draft head and DFlash2 together:
+
+```bash
+./build-hip/nimblechonk bench --offline --ckpt "$model" --ctx 4096 --tokens 16 --repeat 1 \
+    --mtp-spec off --draft-head off --dflash off
+```
+
+HIPRTC compiles kernels at runtime. NVIDIA Tensor Core, hardware FP8/NVFP4 and NVML features are unavailable on the RX 6800. The offline checks do not establish model accuracy or throughput. Use a separate build directory without `-DNC_HIP=ON` for CUDA.
 
 ### 2. Run & Manage
 ```bash

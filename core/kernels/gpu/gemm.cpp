@@ -6,9 +6,13 @@
 #include <map>
 #include <mutex>
 #include <tuple>
+#ifdef NC_HIP
+#include <hip/hip_runtime_api.h>
+#else
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 
 namespace nc::gpu {
 
@@ -523,7 +527,8 @@ extern "C" __global__ void __launch_bounds__(NT) gemh(
         float* __restrict__ Y, long long ldy, int M, int N, int K, int jb0, int nbs, int tiles_m, int tiles_n, int group_m,
         int flags, float clampv, const float* __restrict__ Xt, long long ldt, const int* runif) {
     if (runif && !*runif) return;                                        // the other form of this product has run (gemx)
-    extern __shared__ __align__(16) uint4 SH[];                          // [BN][2][32 lanes]
+    extern __shared__ __align__(16) u32 shared_words[];
+    uint4* SH = (uint4*)shared_words;                                  // [BN][2][32 lanes]
     float* T = (float*)(SH + BN * 2 * 32);                               // [MG][NW][CG][32]
     float* P = T + MG * NW * CG * 32;
     u32* SC = (u32*)(P + MG * NW * CG * 32);                             // [BN][16]
@@ -767,6 +772,7 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
             else P[ti] = g4[0];
         };
         for (int jb = 0; jb < BN; jb += UJ) {
+#ifndef NC_HIP
 #pragma unroll
             for (int u = 0; u < UJ / 8; ++u) {                           // (past the pass: the first weights of the next one)
                 const uint4* z = wt + ((jb + (1 + u) * 8) * 2 + wp * 2) * 32;
@@ -774,6 +780,7 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
             }
 #if SCL
             asm volatile("prefetch.global.L1 [%0];" :: "l"(st + ((jb >> 2) + UJ / 4 + wp) * 16));
+#endif
 #endif
 #pragma unroll
             for (int j = 0; j < UJ; ++j) {
@@ -1032,6 +1039,7 @@ extern "C" __global__ void scat(const float* __restrict__ src, long long lds, co
 }
 )KS";
 
+#ifndef NC_HIP
 // ------------------------------------------------------------------------------------------------ Tensor Core BF16 GEMM (sm_80+)
 // High-throughput mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 kernel for prefill dense GEMMs (K_FP8 & K_BF16).
 // 128 threads (4 warps), tile BM (64 or 32) x BN (128) x BK (32), double-buffered BF16 shared memory (zero bank conflicts).
@@ -1349,22 +1357,33 @@ extern "C" __global__ void __launch_bounds__((BM == 128) ? 256 : 128) gemm_tc(
 #endif
 )KS";
 
+#endif
+
 // ------------------------------------------------------------------------------------------------ driver attributes
-// cuda.h has no accessor for function attributes / occupancy; the driver is loaded by gpu::init(): ask it directly
-// (same approach as linear.cpp).
+#ifdef NC_HIP
+int occupancy(Fn f, int threads, size_t shared = 0) {
+    int blocks = 0;
+    hipError_t r = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, static_cast<hipFunction_t>(f), threads, shared);
+    if (r != hipSuccess) die("gemm: hipModuleOccupancyMaxActiveBlocksPerMultiprocessor: %s", hipGetErrorString(r));
+    return blocks;
+}
+int n_sm() {
+    static const int count = [] {
+        int device, units;
+        hipError_t r = hipGetDevice(&device);
+        if (r == hipSuccess) r = hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device);
+        if (r != hipSuccess) die("gemm: getting compute unit count: %s", hipGetErrorString(r));
+        return units;
+    }();
+    return count;
+}
+#else
 FARPROC drv(const char* name) {
     HMODULE h = GetModuleHandleA("nvcuda.dll");
     if (!h) die("gemm: nvcuda.dll is not loaded (gpu::init() not called?)");
     FARPROC p = GetProcAddress(h, name);
     if (!p) die("gemm: %s not found in nvcuda.dll", name);
     return p;
-}
-int func_attr(Fn f, int attr) {
-    typedef int(__stdcall * F)(int*, int, void*);
-    static F get = (F)(void*)drv("cuFuncGetAttribute");
-    int v = 0;
-    if (int r = get(&v, attr, f)) die("gemm: cuFuncGetAttribute(%d) failed with CUDA error %d", attr, r);
-    return v;
 }
 int occupancy(Fn f, int threads) {
     typedef int(__stdcall * F)(int*, void*, int, size_t);
@@ -1384,6 +1403,7 @@ int n_sm() {
     }
     return n;
 }
+#endif
 
 struct KFn { Fn f = nullptr; int max_threads = 0, regs = 0, occ = 0; };
 
@@ -1408,8 +1428,8 @@ const KFn& gemm_fn(int kind, int cfg, int bk) {
         Module* m = compile(strf("gemm_k%d_c%d_bk%d_mb%d", kind, cfg, bk, minb).c_str(), src.c_str(),
                             {strf("KIND=%d", kind), strf("NTM=%d", CFG_NTM[cfg]), strf("NTN=%d", CFG_NTN[cfg]), strf("BK=%d", bk), strf("MINB=%d", minb)});
         k.f = function(m, "gemm");
-        k.max_threads = func_attr(k.f, 0);
-        k.regs = func_attr(k.f, 4);
+        k.max_threads = kernel_attr(k.f, 0);
+        k.regs = kernel_attr(k.f, 4);
         const int nt = CFG_NTM[cfg] * CFG_NTN[cfg];
         if (k.max_threads < nt) die("gemm: kernel kind %d config %d bk %d cannot run %d threads (%d registers)", kind, cfg, bk, nt, k.regs);
         k.occ = occupancy(k.f, nt);
@@ -1432,8 +1452,8 @@ const KFn& gemv_fn(int kind, int cfg) {
         Module* m = compile(strf("gemv_k%d_c%d", kind, cfg).c_str(), src.c_str(),
                             {strf("KIND=%d", kind), strf("NTM=%d", MV_NTM[cfg]), strf("NTN=%d", MV_NTN[cfg]), strf("TN=%d", MV_TN[cfg])});
         k.f = function(m, "gemv");
-        k.max_threads = func_attr(k.f, 0);
-        k.regs = func_attr(k.f, 4);
+        k.max_threads = kernel_attr(k.f, 0);
+        k.regs = kernel_attr(k.f, 4);
         const int nt = MV_NTM[cfg] * MV_NTN[cfg];
         if (k.max_threads < nt) die("gemm(mv): kernel kind %d config %d cannot run %d threads (%d registers)", kind, cfg, nt, k.regs);
         k.occ = occupancy(k.f, nt);
@@ -1443,6 +1463,12 @@ const KFn& gemv_fn(int kind, int cfg) {
 }
 // ---- wide mat-vec-order kernels: [kind][MG]; block tile (64 * MG) x 32, 256 threads
 const int MH_NW = 8, MH_BN = 32;
+#ifdef NC_HIP
+// RDNA2 has 64 KiB of LDS per workgroup. One row group uses 48 KiB (+2 KiB for FP8 scales).
+constexpr int MH_GROUPS[] = {1};
+#else
+constexpr int MH_GROUPS[] = {4, 2};
+#endif
 std::map<std::pair<int, int>, KFn> g_gemh;
 Fn g_gemh_prep = nullptr;
 dptr g_mh_scr = 0;                       // gemm_mv_scratch
@@ -1451,12 +1477,16 @@ struct MhX { dptr X = 0; int ldx = 0, K = 0; long long m0 = 0, lt = 0; int M = 0
 u32 gemh_shared(int kind, int mg) { return (u32)(MH_BN * 1024 + 2 * mg * MH_NW * (MH_BN / 4) * 128 + (kind == K_FP8 ? MH_BN * 64 : 0)); }
 // more than 48 KB of shared memory per block needs the function attribute MAX_DYNAMIC_SHARED_SIZE_BYTES
 void set_shared(KFn& k, int sh) {
+#ifdef NC_HIP
+    k.occ = k.max_threads >= 32 * MH_NW ? occupancy(k.f, 32 * MH_NW, sh) : 0;
+#else
     typedef int(__stdcall * SetA)(void*, int, int);
     typedef int(__stdcall * Occ)(int*, void*, int, size_t);
     int v = 0;
     if (((SetA)(void*)drv("cuFuncSetAttribute"))(k.f, 8, sh) ||
         ((Occ)(void*)drv("cuOccupancyMaxActiveBlocksPerMultiprocessor"))(&v, k.f, 32 * MH_NW, (size_t)sh)) v = 0;
     k.occ = k.max_threads >= 32 * MH_NW ? v : 0;
+#endif
 }
 const KFn& gemh_fn(int kind, int mg) {
     side_wait();
@@ -1468,16 +1498,21 @@ const KFn& gemh_fn(int kind, int mg) {
                             {strf("KIND=%d", kind), strf("NW=%d", MH_NW), strf("BN=%d", MH_BN), strf("MG=%d", mg), "VV=2"});
         k.f = function(m, "gemh");
         if (!g_gemh_prep) g_gemh_prep = function(m, "gemh_prep");
-        k.max_threads = func_attr(k.f, 0);
-        k.regs = func_attr(k.f, 4);
+        k.max_threads = kernel_attr(k.f, 0);
+        k.regs = kernel_attr(k.f, 4);
         set_shared(k, (int)gemh_shared(kind, mg));
     }
     return k;
 }
-// ---- the wide form with decoded weights: [kind][HP][SCL]; block tile 64 x 128, 256 threads
-const int MX_BN = 128;
+// ---- the wide form with decoded weights: [kind][HP][SCL]; block tile 64 x MX_BN, 256 threads
+#ifdef NC_HIP
+const int MX_BN = 64, MX_UJ = 8;       // 32 KiB LDS, shorter unrolled chain, no prefetch
+const size_t MX_PAD = 0;
+#else
+const int MX_BN = 128, MX_UJ = 32;
+const size_t MX_PAD = 65536;           // behind a decoded matrix: the last pass prefetches past its end
+#endif
 const u32 MX_SHARED = 2 * MH_NW * (MX_BN / 4) * 128;
-const size_t MX_PAD = 65536;             // behind a decoded matrix: the last pass prefetches past its end
 struct MxFn { KFn k; Fn dec = nullptr, prep = nullptr; };
 std::map<std::tuple<int, int, bool>, MxFn> g_gemx;
 const MxFn& gemx_fn(int kind, int hp, bool scl) {
@@ -1487,10 +1522,10 @@ const MxFn& gemx_fn(int kind, int hp, bool scl) {
     if (!m.k.f) {
         const std::string src = std::string(DEC_SRC) + WIDE_SRC + GEMX_SRC;
         Module* mod = compile(strf("gemx_k%d_h%d%s", kind, hp, scl ? "_s" : "").c_str(), src.c_str(),
-                              {strf("KIND=%d", kind), strf("HP=%d", hp), strf("NW=%d", MH_NW), strf("BN=%d", MX_BN), "UJ=32", strf("SCL=%d", scl ? 1 : 0)});
+                              {strf("KIND=%d", kind), strf("HP=%d", hp), strf("NW=%d", MH_NW), strf("BN=%d", MX_BN), strf("UJ=%d", MX_UJ), strf("SCL=%d", scl ? 1 : 0)});
         m.k.f = function(mod, "gemx"); m.dec = function(mod, "gemx_dec"); m.prep = function(mod, "gemx_prep");
-        m.k.max_threads = func_attr(m.k.f, 0);
-        m.k.regs = func_attr(m.k.f, 4);
+        m.k.max_threads = kernel_attr(m.k.f, 0);
+        m.k.regs = kernel_attr(m.k.f, 4);
         set_shared(m.k, (int)MX_SHARED);
     }
     return m;
@@ -1507,7 +1542,8 @@ size_t mx_weight_bytes(int kind, int rows, int cols) {
 }
 size_t mx_scales_at(int kind, int rows, int cols) { return mx_weight_bytes(kind, rows, cols) + MX_PAD; }      // from the weights
 size_t mx_bytes(int kind, int rows, int cols, bool scl) {                // 256 bytes (bounds, flag) + weights + pad (+ block scales + pad)
-    return 256 + mx_scales_at(kind, rows, cols) + (scl ? mx_weight_bytes(kind, rows, cols) / 16 + 4096 : 0);
+    const size_t weights = mx_scales_at(kind, rows, cols);
+    return 256 + weights + (scl ? weights / 16 : 0);
 }
 // gemm_mv_weights: the matrices decoded since the last gemm_mv_forget, each behind 256 bytes: the two bounds of gemx_dec and
 // the flag of gemx_prep
@@ -1530,8 +1566,8 @@ Fn dec_fn(int kind) {
 KFn make_kfn(Module* m, const char* entry) {
     KFn k;
     k.f = function(m, entry);
-    k.max_threads = std::min(1024, func_attr(k.f, 0)) / 32 * 32;
-    k.regs = func_attr(k.f, 4);
+    k.max_threads = std::min(1024, kernel_attr(k.f, 0)) / 32 * 32;
+    k.regs = kernel_attr(k.f, 4);
     if (k.max_threads < 32) die("gemm: kernel %s cannot be launched with a full warp (%d registers)", entry, k.regs);
     return k;
 }
@@ -1746,7 +1782,7 @@ bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fla
     const long long fit = wide_fit(w.cols);
     if (fit < 256) return false;
     chunk = std::min(fit, std::max(256LL, chunk / 256 * 256));
-    for (int mg : {4, 2}) if (gemh_fn(w.kind, mg).occ < 1) return false;
+    for (int mg : MH_GROUPS) if (gemh_fn(w.kind, mg).occ < 1) return false;
     int hp = 0, np = mx_passes(w.kind, w.cols, &hp);
     const bool scl = tiny && w.kind == K_FP8;
     dptr WB = mx_weights(w, hp, scl);                                    // the decoded weights, 0 = none (gemh)
@@ -1778,9 +1814,9 @@ bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fla
             g_mh_x.X = X; g_mh_x.ldx = ldx; g_mh_x.K = K; g_mh_x.m0 = m0; g_mh_x.M = Mc; g_mh_x.lt = lt; g_mh_x.lim = 0;
         }
         // tile height: rounds of one block per SM; a block costs its row groups plus about 1/3 of one for the weights
-        int mg = 4;
+        int mg = MH_GROUPS[0];
         double best = 0;
-        for (int c : {4, 2}) {
+        for (int c : MH_GROUPS) {
             const long long b = (long long)((Mc + 64 * c - 1) / (64 * c)) * ((N + MH_BN - 1) / MH_BN);
             const double t = (double)((b + n_sm() - 1) / n_sm()) * (std::min((double)c, Mc / 64.0) + 0.33);
             if (best == 0 || t < best) { best = t; mg = c; }
@@ -1796,6 +1832,7 @@ bool mv_wide(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fla
     return true;
 }
 
+#ifndef NC_HIP
 // Tensor Core BF16 GEMM dispatcher (uses runtime GPU arch profile in gpu/{blackwell,ada,ampere}).
 // Enabled by default on supported GPUs unless NC_PREFILL_TC=0.
 bool gemm_tc_enabled() {
@@ -1823,6 +1860,7 @@ const KFn& gemm_tc_fn(int kind, int bm) {
     k.occ = 1;
     return cache.emplace(std::make_pair(kind, bm), k).first->second;
 }
+#endif
 
 void gemm_run(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned flags, f32 clamp, const char* who) {
     if (M < 1) die("%s: M = %d", who, M);
@@ -1839,6 +1877,7 @@ void gemm_run(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fl
     const long long chunk = launch_rows(w.rows, w.cols, M);
     const bool same_x = (flags & GEMM_SAME_X) != 0, tiny = (flags & GEMM_TINY) != 0;
     flags &= ~(GEMM_SAME_X | GEMM_TINY);
+#ifndef NC_HIP
     // Fast Blackwell/Ada/Ampere BF16 Tensor Core GEMM for K_FP8, K_BF16, and K_P12 when M >= 16!
     if (gemm_tc_enabled() && M >= 16 && (w.kind == K_FP8 || w.kind == K_BF16 || w.kind == K_P12) && (w.cols % 32 == 0)) {
         const GpuKernelProfile& prof = kernel_profile();
@@ -1862,6 +1901,7 @@ void gemm_run(const WOp& w, dptr X, int ldx, dptr Y, int ldy, int M, unsigned fl
         }
         return;
     }
+#endif
     if ((flags & GEMM_MV) && mv_wide(w, X, ldx, Y, ldy, M, flags, clamp, chunk, same_x, tiny)) return;
     if (flags & GEMM_MV) {
         // mat-vec order: one launch per column segment of gpu::mv (one for every Nano shape) and per M chunk
@@ -2089,7 +2129,7 @@ void gemm_mv_forget_at(dptr w) {
 MvParts gemm_mv_parts(dptr key, int rows, int cols) {
     if (!key || rows < 1 || cols < 32 || cols % 32) die("gemm_mv_parts: a %d x %d matrix at 0x%llx", rows, cols, key);
     if (!g_mx_buf || !wide_ok(K_FP8, rows, cols, false) || wide_fit(cols) < 256) return MvParts::None;
-    for (int mg : {4, 2}) if (gemh_fn(K_FP8, mg).occ < 1) return MvParts::None;       // (mv_wide asks for it)
+    for (int mg : MH_GROUPS) if (gemh_fn(K_FP8, mg).occ < 1) return MvParts::None;       // (mv_wide asks for it)
     if (mx_find(key, rows, cols, K_FP8, true)) return MvParts::Ready;
     int hp = 0;
     mx_passes(K_FP8, cols, &hp);
@@ -2123,14 +2163,16 @@ MvForm gemm_mv_form(const Mat& W) {
 }
 void gemm_mv_load(MvForm W, int nr, bool decoded, bool tiny) {
     const int kind = W.kind;
+#ifndef NC_HIP
     if (gemm_tc_enabled() && (kind == K_FP8 || kind == K_BF16 || kind == K_P12) && (W.cols % 32 == 0)) {
         const GpuKernelProfile& prof = kernel_profile();
         gemm_tc_fn(kind, prof.gemm_tc_bm_large);
         gemm_tc_fn(kind, prof.gemm_tc_bm_small);
     }
+#endif
     gemv_fn(kind, mv_plan(kind, nr, 1));           // (matrices that the wide form takes too: requests of fewer than 256 tokens)
     if (W.cols % 256 || nr < 256) return;
-    for (int mg : {4, 2}) gemh_fn(kind, mg);
+    for (int mg : MH_GROUPS) gemh_fn(kind, mg);
     if (!decoded) return;
     int hp = 0;
     mx_passes(kind, W.cols, &hp);

@@ -421,9 +421,13 @@ __device__ __forceinline__ u16 f32_bf16(float x) {
     return (u16)(u >> 16);
 }
 __device__ __forceinline__ float f16_f32(u16 h) {
+#ifdef NC_HIP
+    return nc_half_float(h);
+#else
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
     return f;
+#endif
 }
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
@@ -493,8 +497,10 @@ __device__ __forceinline__ int df_s4x4(u32 nibs) {
     const u32 lo = nibs & 0x0F0F0F0Fu;
     return (int)(lo | ((lo & 0x08080808u) * 0x1Eu));
 }
+#ifndef NC_HIP
 __device__ __forceinline__ u64 df_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
 __device__ __forceinline__ uint4 df_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
+#endif
 
 // ---- Pre-quantize X[M, cols] -> Q8_0 blocks [M, cols/32, 9] u32 (xe[4], xo[4], xs_f32):
 //   grid = (nb, M), block = 32 (1 warp per 32-element block, 100% coalesced, ~0.003 ms!)
@@ -537,7 +543,9 @@ __device__ __forceinline__ void df_q4_gemm_impl(const u8* __restrict__ W, const 
     const int nb = cols >> 5;
     const uint4* rw = (const uint4*)(W + (size_t)r * (size_t)(cols >> 1));
     const u16* rs = S + (size_t)r * (size_t)nb;
+#ifndef NC_HIP
     const u64 pol = df_ef_pol();
+#endif
 
     float acc[TM];
     #pragma unroll
@@ -545,7 +553,11 @@ __device__ __forceinline__ void df_q4_gemm_impl(const u8* __restrict__ W, const 
 
     const int m_lim = min(TM, M - m0);
     for (int b = lane; b < nb; b += 32) {
+#ifdef NC_HIP
+        const uint4 pk = rw[b];
+#else
         const uint4 pk = df_ld4_ef(rw + b, pol);
+#endif
         const float sc = f16_f32(rs[b]);
         const int we0 = df_s4x4(pk.x), wo0 = df_s4x4(pk.x >> 4);
         const int we1 = df_s4x4(pk.y), wo1 = df_s4x4(pk.y >> 4);

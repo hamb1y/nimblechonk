@@ -13,6 +13,9 @@
 
 #include "api/http_proto.h"
 #include "kernels/gpu/arch_dispatch.h"
+#ifdef NC_HIP
+#include "kernels/gpu/attn.h"
+#endif
 #include "kernels/gpu/cuda.h"
 #include "kernels/gpu/expert.h"
 #include "kernels/gpu/linear.h"
@@ -99,7 +102,13 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     if (cfg.memory.vram_gb > 0.0) {
         eo.vram_slots_max = (int)std::min<double>((double)n_exp, std::max(0.0, cfg.memory.vram_gb * 1e9 / (double)rec));
     }
+#ifdef NC_HIP
+    // An explicit count is still subject to the card's free memory, reserve and --vram-gb.
+    if (cfg.core.gpu_experts >= 0) eo.vram_slots_max = std::min(eo.vram_slots_max, cfg.core.gpu_experts);
+    eo.vram_headroom = std::max(eo.vram_headroom, eo.vram_floor);
+#else
     if (cfg.core.gpu_experts >= 0) eo.vram_slots = cfg.core.gpu_experts;
+#endif
 
     eo.verbose = !cfg.core.quiet;
     eo.sched = 1;
@@ -123,9 +132,13 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.ffn1 = cfg.core.ffn1;
     eo.slab_cols = true;
     eo.mix11 = true;
+#ifdef NC_HIP
+    eo.expert_tail = 3;      // stream/event overlap; the two-row tail and chained gates require CUDA graphs
+#else
     eo.expert_tail = 7;
     eo.graphs = cfg.core.graphs;
     eo.chain_gates = true;
+#endif
     eo.late_lookahead = true;
     eo.bell = cfg.core.bell;
     eo.bell_limit_us = cfg.core.bell_limit_us;
@@ -136,10 +149,12 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.emb_cache = cfg.core.emb_cache;
     eo.mix0_cache = cfg.core.mix0_cache;
     eo.host_trim = true;
+#ifndef NC_HIP
     eo.gpu_ahead = 21;
     eo.gpu_ahead_mix_mb = 24;
     eo.gpu_ahead_min_cpu = 6;
     eo.gpu_reader_mb = 24;
+#endif
     eo.warm_guess = cfg.tiering.warm_guess;
     use_gpu_sample = cfg.core.gpu_sample;
     ingest_min = cfg.core.ingest_min_tokens;
@@ -167,16 +182,19 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
     io.gemm_order = 1;
     io.io_graded = true;
-    // Keep 0.75 GiB OS margin during ingest (Engine::ingest self-grades reader buffers down to ~14 MiB and shrinks
-    // segment size if needed, preventing catastrophic silent fallback to 20 tok/s token-by-token prefill!).
+#ifdef NC_HIP
+    // Pinned staging memory is not reclaimable. Grade the reader before crossing the hard RAM floor.
+    io.host_keep_ram_gb = std::max(cfg.core.ingest_keep_ram_gb, ram_reserve_hard_gib);
+#else
     io.host_keep_ram_gb = std::min(cfg.core.ingest_keep_ram_gb, 0.75);
+#endif
 
     gpu::init();
     if (eo.verbose) {
         server_log("gpu kernels: %s", gpu::kernel_profile_desc().c_str());
         server_log("kernel cache: %s", gpu::kernel_cache_desc().c_str());
         server_log("dense weights: 12-bit packing %s", cfg.core.pack12 ? "ON" : "off");
-        server_log("vram guardrails: hard floor %.0f MiB (NVML), soft reserve %.0f MiB",
+        server_log("vram guardrails: hard floor %.0f MiB, soft reserve %.0f MiB",
                    vram_reserve_hard_mb, vram_reserve_soft_mb);
     }
 
@@ -239,8 +257,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     }
 
     // TierOptions with hard RAM ceiling (default 0 = auto: total system RAM - 4 GiB) and SOFT OS MemAvailable reserve.
-    // Reserve +0.75 GiB headroom when kv_host_kv is enabled so long-context host-mapped FP8 K/V + prefill reader buffers
-    // keep MemAvailable cleanly above the 3.0 GiB hard floor.
+    // MemAvailable already reflects allocations made while loading the engine.
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
@@ -251,7 +268,22 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                                          : std::max(0.0, total_ram_gib - ram_reserve_soft_gib);
     ram_limit_gib = eff_ram_limit_gib;
     const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
+#ifdef NC_HIP
+    // Each growing host cache is replaced before its old allocation can be freed. Leave room for
+    // the remaining rows and one overlapping allocation. Fixed-size caches are already resident.
+    size_t host_growth = 0, largest_cache = 0;
+    if (eo.kv_host_kv && eo.kv_fp8 && eng->kv_progressive()) {
+        const size_t rows = (size_t)(eo.max_ctx - eng->kv_capacity());
+        for (const auto* att : eng->attn_cores()) {
+            const size_t stride = gpu::attn_kv8_stride(att);
+            host_growth += rows * stride;
+            largest_cache = std::max(largest_cache, (size_t)eo.max_ctx * stride);
+        }
+    }
+    const double extra_host_kv_gib = (double)(host_growth + largest_cache) / gib;
+#else
     const double extra_host_kv_gib = cfg.memory.kv_host_kv ? 0.75 : 0.0;
+#endif
     const double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
     const double cap_ram = std::max(0.0, (eff_ram_limit_gib - extra_host_kv_gib) * gib);
     double ram = std::min(cap_ram, avail_ram);
@@ -419,7 +451,7 @@ void Runtime::enforce_resource_guardrails() {
         }
     }
 
-    // 3. GPU VRAM Hard Floor Guardrail (NVML physical floor)
+    // 3. GPU VRAM hard floor
     if (eng && eo.vram_floor > 0) {
         eng->keep_floor();
     }
@@ -514,7 +546,7 @@ void Runtime::update_telemetry(Telemetry& tele) {
     }
 
     std::lock_guard<std::mutex> lk(tele.mu);
-    tele.device_name = gpu::device_name() ? gpu::device_name() : "CUDA GPU";
+    tele.device_name = gpu::device_name() ? gpu::device_name() : "GPU";
     tele.gpu_arch = gpu::kernel_profile_desc();
     tele.cpu_kernel = cpu ? cpu->kernel_name() : "";
     tele.cpu_threads = cpu ? cpu->threads() : 0;
@@ -690,10 +722,13 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tp;
 
     size_t first = 0;
-    // Critical OOM RAM guardrail: Engine::ingest self-grades down to a ~14 MiB reader and shrinks segments,
-    // so only skip layer-major prefill under extreme OS OOM pressure (< 0.75 GiB MemAvailable).
+    // Engine::ingest grades the reader and segment size against available RAM.
     const double mem_avail_gib = nc_platform_mem_available_gib();
+#ifdef NC_HIP
+    const double ingest_min_avail_gib = ram_reserve_hard_gib;
+#else
     const double ingest_min_avail_gib = std::min(0.75, ram_reserve_hard_gib);
+#endif
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
 
     auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
@@ -738,11 +773,15 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 return false;
             }
             if (got != n_chunk && n_chunk >= 256) {
-                // Retry once with compact segment + low host RAM floor before EVER falling back to 20 tok/s token prefill!
+                // Retry once with a compact segment before falling back to token prefill.
                 server_log("prefill: ingest attempt 1 returned %d/%d (%s) — retrying compact layer-major pass",
                            got, n_chunk, is.note.empty() ? "unknown reason" : is.note.c_str());
                 IngestOptions io_low = io_run;
+#ifdef NC_HIP
+                io_low.host_keep_ram_gb = ram_reserve_hard_gib;
+#else
                 io_low.host_keep_ram_gb = 0.35;
+#endif
                 io_low.segment = std::min(n_chunk, 8192);
                 is = IngestStats{};
                 got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is, ov_chunk);

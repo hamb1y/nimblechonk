@@ -28,6 +28,10 @@ static std::string g_name;
 template <class T> static void sym(HMODULE h, const char* n, T& fp) { fp = (T)(void*)GetProcAddress(h, n); }
 
 static HMODULE load_dll() {
+#ifdef NC_HIP
+    // Even on a mixed-vendor machine, NVML's device 0 is not our HIP device.
+    return nullptr;
+#else
     // the system folder only (no search of the current or the program folder), then the driver's NVSMI folder
     HMODULE h = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (h) return h;
@@ -35,6 +39,7 @@ static HMODULE load_dll() {
     const DWORD n = ExpandEnvironmentStringsW(L"%ProgramW6432%\\NVIDIA Corporation\\NVSMI\\nvml.dll", path, MAX_PATH);
     if (n == 0 || n > MAX_PATH || path[0] == L'%') return nullptr;
     return LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+#endif
 }
 
 static bool open_locked() {

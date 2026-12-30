@@ -84,6 +84,9 @@ Graph::~Graph() {
 bool ready_locked() {
     if (g_state >= 0) return g_state == 1;
     g_state = 0;
+#ifdef NC_HIP
+    g_why = "CUDA graph replay is unavailable on HIP";
+#else
     HMODULE cu = GetModuleHandleA("nvcuda.dll");
     if (!cu) { g_state = -1; return false; }
     auto get = [&](const char* n, auto& p) { p = (std::remove_reference_t<decltype(p)>)(void*)GetProcAddress(cu, n); return p != nullptr; };
@@ -98,6 +101,7 @@ bool ready_locked() {
     if (!ok) g_why = "the driver does not export the graph API";
     else if (kprobe_active()) g_why = "the kernel probe is on";
     else g_state = 1;
+#endif
     return g_state == 1;
 }
 const std::vector<u32>& sizes_of(Fn f) {                 // caller holds g_mu

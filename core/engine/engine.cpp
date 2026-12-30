@@ -37,17 +37,13 @@ namespace nc {
 using gpu::dptr;
 using gpu::Mat;
 
-// ------------------------------------------------------------------------------------------------ driver queue flush
-// Under WDDM the CUDA driver batches kernel launches in user mode: the tail of a queued batch is only submitted to the
-// GPU at the next blocking call (measured with tools/flushprobe.cpp: of 40 queued mat-vecs about a quarter had not
-// started after a 60 ms host sleep). The schedule needs the mixer and the shared expert to RUN while the host
-// evaluates the CPU experts, so the queue is flushed explicitly with the non-blocking cuStreamQuery(0) (about 6 us).
-// cuda.h has no such call; it is fetched here from the already loaded nvcuda.dll.
-static void gpu_flush() {
-    typedef int(__stdcall * StreamQuery)(void*);
-    static StreamQuery q = (StreamQuery)(void*)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuStreamQuery");
-    gpu::graph_cut();
-    if (q) q(nullptr);
+// Mapped words are shared with the device. Match its system-scope stores/loads so that seeing a
+// completion publishes the readback, and ringing a gate publishes the host's rows before the GPU reads them.
+static u32 load_flag(u32* word) {
+    return std::atomic_ref<u32>(*word).load(std::memory_order_acquire);
+}
+static void publish_flag(u32* word, u32 value) {
+    std::atomic_ref<u32>(*word).store(value, std::memory_order_release);
 }
 
 // ------------------------------------------------------------------------------------------------ doorbell: the wait
@@ -55,7 +51,7 @@ static void gpu_flush() {
 // false, when the gate wrote "given up" (2 g + 1) into its host-mapped result word, since the readback behind it then
 // does nothing and its flag never arrives. Same escalation as wait_flag; dies only when neither word arrives once the
 // GPU queue is empty.
-static bool wait_flag_bell(const volatile u32* flag, u32 seq, const volatile u32* res, u32 g);
+static bool wait_flag_bell(u32* flag, u32 seq, u32* res, u32 g);
 
 // ------------------------------------------------------------------------------------------------ schedule D: sync A
 // Waits until the to_host kernel of a MoE block has written `seq` into the host-mapped flag. Normal case: a busy wait
@@ -70,18 +66,18 @@ static bool wait_flag_bell(const volatile u32* flag, u32 seq, const volatile u32
 //   * only a flag that is still missing once EVERYTHING queued has completed is a defect (die).
 static const double kWaitQuery = 0.02, kWaitBlock = 2.0;
 static const int kMtpRows = 4096;          // rows of the vocabulary a guess of the MTP head may keep
-static void wait_flag(const volatile u32* flag, u32 seq) {
+static void wait_flag(u32* flag, u32 seq) {
     Timer t;
     double next_query = kWaitQuery;
     for (u64 n = 1;; n++) {
-        if (*flag == seq) { std::atomic_thread_fence(std::memory_order_acquire); return; }
+        if (load_flag(flag) == seq) return;
         if ((n & 1023) == 0) {
             const double s = t.sec();
             if (s > kWaitBlock) {
                 gpu::sync();
-                std::atomic_thread_fence(std::memory_order_acquire);
-                if (*flag != seq)
-                    die("engine: schedule D: the router readback never arrived (flag %u, expected %u) although the GPU queue is empty", *flag, seq);
+                const u32 actual = load_flag(flag);
+                if (actual != seq)
+                    die("engine: schedule D: the router readback never arrived (flag %u, expected %u) although the GPU queue is empty", actual, seq);
                 return;
             }
             if (s > next_query) { (void)gpu::stream_done(nullptr); next_query = s + 0.001; }
@@ -355,22 +351,22 @@ void print_breakdown(FILE* f, const EngineStats& s, const char* title) {
     print_lookahead(f, s);
 }
 
-static bool wait_flag_bell(const volatile u32* flag, u32 seq, const volatile u32* res, u32 g) {
+static bool wait_flag_bell(u32* flag, u32 seq, u32* res, u32 g) {
     const u32 gave_up = 2u * g + 1u;
     Timer t;
     double next_query = kWaitQuery;
     for (u64 n = 1;; n++) {
-        if (*flag == seq) { std::atomic_thread_fence(std::memory_order_acquire); return true; }
-        if (*res == gave_up) { std::atomic_thread_fence(std::memory_order_acquire); return false; }
+        if (load_flag(flag) == seq) return true;
+        if (load_flag(res) == gave_up) return false;
         if ((n & 1023) == 0) {
             const double s = t.sec();
             if (s > kWaitBlock) {
                 gpu::sync();
-                std::atomic_thread_fence(std::memory_order_acquire);
-                if (*flag == seq) return true;
-                if (*res == gave_up) return false;
+                const u32 actual = load_flag(flag), outcome = load_flag(res);
+                if (actual == seq) return true;
+                if (outcome == gave_up) return false;
                 die("engine: doorbell: neither the router readback (flag %u, expected %u) nor the gate's outcome (%u, gate %u) arrived although the GPU "
-                    "queue is empty", *flag, seq, *res, g);
+                    "queue is empty", actual, seq, outcome, g);
             }
             if (s > next_query) { (void)gpu::stream_done(nullptr); next_query = s + 0.001; }
         }
@@ -451,9 +447,9 @@ struct Engine::Impl {
     MtpDraft* mt = nullptr;            // the same while it is in use (Engine::set_mtp)
     dptr mt_xs = 0, mt_hn = 0;         // draft_prepare's copy of the state and its norm (not used)
     u32* mt_out_h = nullptr; dptr mt_out_d = 0;    // host-mapped candidate record, and its flag behind it
-    volatile u32* mt_flag_h = nullptr; dptr mt_flag_d = 0;
+    u32* mt_flag_h = nullptr; dptr mt_flag_d = 0;
     dptr mt_z = 0, mt_scr = 0;         // the guess's own scores and selection scratch: the output head's may still be needed
-    volatile u32* mt_bell_h = nullptr; dptr mt_bell_d = 0;       // {doorbell, the gate's outcome}, on a cache line of its own
+    u32* mt_bell_h = nullptr; dptr mt_bell_d = 0;       // {doorbell, the gate's outcome}, on a cache line of its own
     u32 mt_gate = 0;                   // the last gate queued
     int mt_armed = -1;                 // position of the token it waits for, -1: none
     f32 mt_armed_delta = 0;
@@ -1259,13 +1255,13 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             if (opt_.vram_floor > 0 && opt_.vram_slots > 0) {
                 const std::string why = gpu::vram_phys_open(opt_.vram_floor, opt_.vram_reserve);
                 if (why.empty()) {
-                    // the slots of today's rule first, whole chunks; the rest once NVML has shown them (below)
+                    // Allocate whole chunks first; grow only after the physical memory reading reflects them.
                     const size_t room = rsv + EngineOptions::kPhysSlack + EngineOptions::kPhysLater, pf = gpu::vram_free();
                     phys_slots = std::min({pf > room ? (pf - room) / stride : 0, budget + EngineOptions::kPhysExtra / stride, most});
                     const size_t ch = (size_t)opt_.slab_chunk_slots;
                     if (phys_slots > budget && budget > ch) opt_.vram_slots = (int)(std::min(budget, most) / ch * ch);
                     else opt_.vram_slots = (int)std::min(phys_slots, (size_t)opt_.vram_slots);
-                } else if (opt_.verbose) fprintf(stderr, "engine: the slab follows cuMemGetInfo (%s)\n", why.c_str());
+                } else if (opt_.verbose) fprintf(stderr, "engine: the slab follows the driver memory budget (%s)\n", why.c_str());
             }
         }
     }
@@ -1276,7 +1272,7 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             gpu::slab_grow(slab_, (int)phys_slots, grow_reserve_() + EngineOptions::kPhysLater + (opt_.slab_cols ? (size_t)8 << 20 : 0));
         opt_.vram_slots = gpu::slab_slots(slab_);
         if (opt_.verbose && gpu::vram_phys_on())
-            fprintf(stderr, "engine: expert slab sized by the memory physically free: %d slots, %.0f MB physically free (floor %.0f), %.0f MB by cuMemGetInfo\n",
+            fprintf(stderr, "engine: expert slab sized by the memory physically free: %d slots, %.0f MB physically free (floor %.0f), %.0f MB by driver budget\n",
                     opt_.vram_slots, gpu::vram_phys_free() / 1048576.0, opt_.vram_floor / 1048576.0, gpu::mem_free() / 1048576.0);
         gpu::slab_set_cols(slab_, opt_.slab_cols && opt_.rank_sum && gpu::slab_can_cols(c.latent, c.exp_hidden, c.top_k));
         vram_slab_ = gpu::slab_bytes(slab_);
@@ -1913,7 +1909,7 @@ bool Engine::draft_step_(f32 delta) {
         gpu::signal_host(m.dh_flag_d + 64, ++m.dh_seq);
         if (t == 0) mtp_arm_(); else mtp_cancel_();
         gpu::flush();
-        if (t == 0 && prov_) while (!prov_->beside_head() && *(volatile u32*)(m.dh_flag_h + 16) != m.dh_seq) _mm_pause();
+        if (t == 0 && prov_) while (!prov_->beside_head() && load_flag(m.dh_flag_h + 16) != m.dh_seq) _mm_pause();
         wait_flag(m.dh_flag_h + 16, m.dh_seq);
         if (rec[2] != 2) break;
         stats_.dh.retries++;
@@ -1962,7 +1958,7 @@ void Engine::cert_wait() {
     if (cert_left_ > 0) mtp_cancel_();    // the pieces queued now come behind the gate
     cert_flush();
     auto wait = [&] {
-        if (*(volatile u32*)m_->dh_flag_h == m_->dh_cseq) { std::atomic_thread_fence(std::memory_order_acquire); return; }
+        if (load_flag(m_->dh_flag_h) == m_->dh_cseq) return;
         gpu::flush();
         wait_flag(m_->dh_flag_h, m_->dh_cseq);
     };
@@ -2082,7 +2078,7 @@ void Engine::mtp_arm_() {
 void Engine::mtp_cancel_() {
     Impl& m = *m_;
     if (m.mt_armed < 0) return;
-    *m.mt_bell_h = m.mt_gate;
+    publish_flag(m.mt_bell_h, m.mt_gate);
     m.mtp->ahead_drop(m.mt_armed);
     m.mt_armed = -1;
     stats_.mtp.lost++;
@@ -2101,11 +2097,10 @@ const LogitCands* Engine::mtp_draft(int token, f32 delta) {
     if (m.mt_armed == pos_ && m.mt_armed_delta == delta) {
         // the block has been queued behind the output head: it only waits for the token
         m.mt->ahead_token(token, m.mt_emb.data());
-        std::atomic_thread_fence(std::memory_order_release);
-        *m.mt_bell_h = m.mt_gate;
+        publish_flag(m.mt_bell_h, m.mt_gate);
         m.mt_armed = -1;
         wait_flag(m.mt_flag_h, m.mt_seq);
-        ready = m.mt_bell_h[1] == 2 * m.mt_gate;
+        ready = load_flag(m.mt_bell_h + 1) == 2 * m.mt_gate;
         if (!ready) { m.mt->ahead_drop(pos_); st.lost++; }           // it came too late: again, without the gate
     } else mtp_cancel_();
     if (!ready) {
@@ -2848,10 +2843,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         if (m.bseq >= 0x7FFFFFFFu) m.bseq = 0;             // 2 g + 1 must not wrap
         return ++m.bseq;
     };
-    auto ring = [&](u32 g) {
-        std::atomic_thread_fence(std::memory_order_release);
-        *(volatile u32*)m.bell_h = g;
-    };
+    auto ring = [&](u32 g) { publish_flag(m.bell_h, g); };
     if (!m.links.empty()) { drop_links(); ring(next_gate()); }      // left by a step that ended in an exception
     if (m.tl.t) {                  // the same: nothing may still wait for a list or write
         if (!m.tl.listed) gpu::experts_early_release(slab_, m.tl.t, 0, nullptr, nullptr);
@@ -3002,8 +2994,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     // the prediction queued with b, if it is here (else false): its best RAM residents for the CPU helpers, which have nothing to do
     auto late_take = [&](int b, u32 seq) {
         if (late_seen == seq) return true;
-        if (*(volatile u32*)m.flag2_h != seq) return false;
-        std::atomic_thread_fence(std::memory_order_acquire);
+        if (load_flag(m.flag2_h) != seq) return false;
         late_seen = seq;
         const Blk& t = m.blk[(size_t)m.blk[(size_t)b].late_tgt];
         const int E = c.n_experts, K = c.top_k;
@@ -3331,7 +3322,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     fflush(stderr);
                     exit(3);
                 }
-                if (fault && opt_.bell_fault == 7) *(volatile u32*)m.bell_h = g;            // negative control: too early
+                if (fault && opt_.bell_fault == 7) ring(g);            // negative control: too early
                 const bool long_wait = prov_->pending_misses() > 0;        // the helpers can read on while the SSD works
                 const bool ahead = late && k.late_tgt >= 0;
                 if (long_wait) guess_after(b);
@@ -3375,7 +3366,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     if (!long_wait) guess_after(b);             // the host's own guess, until the card's arrives
                     if (ahead) {
                         Timer w;
-                        while (!late_take(b, seq) && *(volatile u32*)m.flag_h != pre_seq && *(volatile u32*)m.bres_h != 2u * g + 1u && w.sec() < 0.002) _mm_pause();
+                        while (!late_take(b, seq) && load_flag(m.flag_h) != pre_seq && load_flag(m.bres_h) != 2u * g + 1u && w.sec() < 0.002) _mm_pause();
                     }
                 }
                 if (la_on && opt_.host_trim) { lookahead_recall(b); lap(PH_LOOKAHEAD); }
@@ -3468,7 +3459,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                 const int L = c.latent;
                 gpu::ffn_s(k.sw1, k.sw2, m.f, m.ftmp, m.u2, B, c.act_clamp, b);  // shared expert, queued
                 dptr z = m.zg;
-                if (cpu && opt_.flush) gpu_flush();                                // let the queued GPU work start now
+                if (cpu && opt_.flush) gpu::flush(nullptr);                        // let the queued GPU work start now
                 if (la_on) { lookahead_host(b); if (opt_.host_trim) lookahead_recall(b); }
                 if (cpu) {
                     lap(PH_QUEUE);
@@ -3519,7 +3510,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
     if (want_logits) result = head_(token, cand_mode, cand_delta);
     else {
         gap_submit();
-        if (opt_.flush) gpu_flush();          // the queued tail runs while the host prepares the next token
+        if (opt_.flush) gpu::flush(nullptr);  // the queued tail runs while the host prepares the next token
         lap(PH_QUEUE);
     }
     stats_.launches += gpu::launch_count() - launches0;

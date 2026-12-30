@@ -23,9 +23,23 @@ static double now_ms() {
     return (double)c.QuadPart * k;
 }
 
+// On Linux HIP, mem_free() is the card's live free VRAM. It needs neither
+// NVML's delayed-update compensation nor a second, independent budget check.
+static bool direct_memory() {
+#ifdef NC_HIP
+    return !g_reader;
+#else
+    return false;
+#endif
+}
+
 static bool read_card(u64* total, u64* free) { return g_reader ? g_reader(total, free) : nvml::memory(total, free); }
 
 static bool refresh() {
+    if (direct_memory()) {
+        g_free = mem_free();
+        return true;
+    }
     u64 t = 0, f = 0;
     if (!read_card(&t, &f)) {
         g_on = false;
@@ -40,6 +54,7 @@ static bool refresh() {
 }
 
 static size_t phys_locked() {
+    if (direct_memory()) return mem_free();
     const double t = now_ms();
     if (t - device_alloc_ms() >= 20.0 && t - g_t >= 50.0 && !refresh()) return 0;
     const u64 b = device_bytes();
@@ -48,6 +63,7 @@ static size_t phys_locked() {
 }
 
 static void settle() {
+    if (direct_memory()) return;
     const double left = 20.0 - (now_ms() - device_alloc_ms());
     if (left > 0) Sleep((DWORD)left + 1);
 }
@@ -55,13 +71,15 @@ static void settle() {
 std::string vram_phys_open(size_t floor, size_t reserve) {
     std::lock_guard<std::mutex> g(g_mu);
     g_on = g_lost = false;
-    if (!g_reader && !nvml::memory_open(pci_bus_id().c_str())) return "NVML is not available for this card";
-    u64 t = 0, f = 0;
-    settle();
-    if (!read_card(&t, &f)) return "NVML does not report the memory of this card";
-    const u64 ct = (u64)mem_total();
-    if (t < ct - ct / 20 || t > ct + ct / 20 || f > t)
-        return strf("NVML and CUDA disagree (%.0f and %.0f MB in all, %.0f MB free)", t / 1048576.0, ct / 1048576.0, f / 1048576.0);
+    if (!direct_memory()) {
+        if (!g_reader && !nvml::memory_open(pci_bus_id().c_str())) return "NVML is not available for this card";
+        u64 t = 0, f = 0;
+        settle();
+        if (!read_card(&t, &f)) return "NVML does not report the memory of this card";
+        const u64 ct = (u64)mem_total();
+        if (t < ct - ct / 20 || t > ct + ct / 20 || f > t)
+            return strf("NVML and CUDA disagree (%.0f and %.0f MB in all, %.0f MB free)", t / 1048576.0, ct / 1048576.0, f / 1048576.0);
+    }
     g_floor = floor;
     g_reserve = reserve;
     g_on = refresh();
@@ -82,7 +100,7 @@ bool vram_phys_check(size_t bytes) {
     const u64 seen = before > g_free ? before - g_free : 0;
     if (seen + bytes / 10 >= bytes) return true;
     g_on = false;
-    fprintf(stderr, "vram: %.0f MB were allocated and NVML shows %.0f MB less: the slab follows cuMemGetInfo\n", bytes / 1048576.0, seen / 1048576.0);
+    fprintf(stderr, "vram: %.0f MB were allocated but free VRAM fell by only %.0f MB: the slab uses the budget rule\n", bytes / 1048576.0, seen / 1048576.0);
     return false;
 }
 
@@ -110,8 +128,13 @@ bool vram_low() {
 
 bool vram_phys_poll(size_t* free_bytes) {
     std::lock_guard<std::mutex> g(g_mu);
+    if (!g_on) return false;
+    if (direct_memory()) {
+        *free_bytes = mem_free();
+        return true;
+    }
     u64 t = 0, f = 0;
-    if (!g_on || !read_card(&t, &f)) return false;
+    if (!read_card(&t, &f)) return false;
     *free_bytes = (size_t)f;
     return true;
 }

@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(nimblechonk LANGUAGES CXX)
 
+option(NC_HIP "Use AMD HIP/HIPRTC instead of NVIDIA CUDA/NVRTC" OFF)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -105,6 +107,19 @@ file(GLOB NC_CORE_SRCS CONFIGURE_DEPENDS
     core/engine/*.cpp
 )
 
+if(NC_HIP)
+    list(REMOVE_ITEM NC_CORE_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/gpu/cuda.cpp")
+    set(NC_ROCM_ROOTS "${ROCM_PATH}" "$ENV{ROCM_PATH}" /opt/rocm)
+    find_path(NC_HIP_INCLUDE_DIR hip/hip_runtime_api.h HINTS ${NC_ROCM_ROOTS} PATH_SUFFIXES include REQUIRED)
+    find_library(NC_HIP_LIBRARY amdhip64 HINTS ${NC_ROCM_ROOTS} PATH_SUFFIXES lib lib64 REQUIRED)
+    find_library(NC_HIPRTC_LIBRARY hiprtc HINTS ${NC_ROCM_ROOTS} PATH_SUFFIXES lib lib64 REQUIRED)
+    target_compile_definitions(nc_platform PUBLIC NC_HIP=1 __HIP_PLATFORM_AMD__=1)
+    target_include_directories(nc_platform SYSTEM PUBLIC ${NC_HIP_INCLUDE_DIR})
+    target_link_libraries(nc_platform PUBLIC ${NC_HIP_LIBRARY} ${NC_HIPRTC_LIBRARY})
+else()
+    list(REMOVE_ITEM NC_CORE_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/gpu/hip.cpp")
+endif()
+
 add_library(nc_core STATIC ${NC_CORE_SRCS})
 target_include_directories(nc_core PUBLIC ${NC_INCLUDES})
 target_compile_options(nc_core PRIVATE ${NC_COMMON_FLAGS})
@@ -183,3 +198,13 @@ target_include_directories(t_radix_kv PRIVATE ${NC_INCLUDES})
 target_compile_options(t_radix_kv PRIVATE ${NC_COMMON_FLAGS})
 nc_apply_arch_flags(t_radix_kv)
 target_link_libraries(t_radix_kv PRIVATE nc_handling)
+
+if(NC_HIP)
+    foreach(test IN ITEMS t_hip t_hip_kernels t_hip_attention t_hip_head t_hip_state)
+        add_executable(${test} tests/${test}.cpp)
+        target_include_directories(${test} PRIVATE ${NC_INCLUDES})
+        target_compile_options(${test} PRIVATE ${NC_COMMON_FLAGS})
+        nc_apply_arch_flags(${test})
+        target_link_libraries(${test} PRIVATE nc_handling)
+    endforeach()
+endif()
