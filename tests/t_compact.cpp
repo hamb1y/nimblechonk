@@ -13,6 +13,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -256,7 +257,12 @@ static int run_file(const std::string& path, int n) {
     printf("\nmicroseconds per expert, 10 different experts per call out of %d (%.0f MB; cold when that exceeds the caches)\n", n, n * 3.1);
     printf("%8s %-22s %10s %10s\n", "threads", "kernel", "1 input", "2 inputs");
     for (int threads : {1, 4, 8, 12, 16, 19, 27}) {
-        if (threads > (int)sysconf(_SC_NPROCESSORS_ONLN)) break;
+#ifdef _WIN32
+        const int online = (int)std::thread::hardware_concurrency();
+#else
+        const int online = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+        if (online > 0 && threads > online) break;
         po.threads = threads;
         ek::Pool pool(po);
         auto row = [&](const char* name, const std::vector<const u8*>& rs, const u8* a, const ek::AltKernel* ak) {
