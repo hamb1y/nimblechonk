@@ -3,6 +3,13 @@ NOTICE
 NimbleChonk
 Copyright (c) 2026 hamb1y
 
+NimbleChonk is licensed under the Hamb License 1.0 (BSD 3-Clause + Attribution
++ No Major Commercial + Hard-Fork Notice). The full license text is in LICENSE;
+the canonical license repository is https://github.com/hamb1y/hamb-license.
+The Hamb License applies to original NimbleChonk code and documentation.
+Portions originating from ChonkStream, third-party components, and
+contributions remain under their respective licenses as described below.
+
 NimbleChonk is a clean Linux-first refactor of ChonkStream with a strict
 core/ + handling/ architecture, YAML configuration, native io_uring O_DIRECT
 streaming, hybrid radix state caching, and the NemoChonk Strata telemetry panel.
@@ -18,6 +25,11 @@ assets/params.nano.json) originate from Straull/ChonkStream under the MIT Licens
 
 NimbleChonk is an independent project. It is not affiliated with, endorsed by,
 or sponsored by Mistral AI.
+
+Contributor notice: portions authored by Conrad H. Carl (@CHC0815) in the AVX2
+and AVX-VNNI compact-kernel work (PR #2) were contributed while this repository
+was published under the BSD 3-Clause License and remain available under those
+terms unless otherwise agreed in writing.
 
 --------------------------------------------------------------------------------
 Additional Third-Party Material in NimbleChonk

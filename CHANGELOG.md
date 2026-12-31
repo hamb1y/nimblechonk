@@ -4,6 +4,10 @@ All notable changes to NimbleChonk are documented here.
 
 ## v1.4.0 (2027-01-01)
 
+### License
+
+- Relicensed original NimbleChonk code under the [Hamb License 1.0](https://github.com/hamb1y/hamb-license) (BSD 3-Clause + Attribution + No Major Commercial + Hard-Fork Notice). Internal use is unrestricted; a commercial license is required for US$100M+ revenue commercial offerings or commercial offerings whose primary purpose is serving an LLM through the engine, and hard forks must notify the licensor within 30 days. ChonkStream-derived MIT portions and third-party components remain under their own licenses.
+
 ### Hardware support
 
 - Aligned GPU expert input rounding with the CPU top-digit path. Earlier builds could produce different greedy tokens as experts moved between RAM and VRAM. See [placement parity](docs/PERFORMANCE_VARIANCE.md) for the hardware check.

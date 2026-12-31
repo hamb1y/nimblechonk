@@ -69,7 +69,7 @@ Quants are named **`CR[size]`**, where `[size]` is total disk size in **GiB excl
    - Isolate parallel tasks in **dedicated git worktrees and feature branches** (`feat/...`, `fix/...`) so agents never overwrite each other's files.
    - **NEVER** push to `main`, create git tags, publish GitHub releases, or post publicly (HN/Reddit/YouTube) unless explicitly instructed by the user for that exact action.
    - **NEVER** fast-forward merge external PRs without asking first.
-   - Keep `LICENSE` (BSD 3-Clause) and `NOTICE` (ChonkStream MIT + third-party attributions) accurate and intact.
+   - Keep `LICENSE` (Hamb License 1.0: BSD 3-Clause + Attribution + No Major Commercial + Hard-Fork Notice) and `NOTICE` (ChonkStream MIT + third-party attributions) accurate and intact.
 7. **GPU, RAM & cloud discipline:**
    - **Always run `nvidia-smi` before launching GPU tests, benchmarks, or quantizers** to avoid colliding with or OOMing another agent or the user's desktop.
    - Check available RAM, VRAM and memory pressure before each model load. Run Linux benchmarks in a memory-limited cgroup with swap disabled. Stop on pressure, and never overlap a model run with a build or another heavy job.
