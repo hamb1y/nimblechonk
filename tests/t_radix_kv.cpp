@@ -13,6 +13,7 @@
 #include "api/http_proto.h"
 #include "api/http_server.h"
 #include "config/yaml_config.h"
+#include "kernels/gpu/arch_dispatch.h"
 #include "kernels/gpu/attn.h"
 #include "kernels/gpu/cuda.h"
 #include "radix/radix_cache.h"
@@ -256,6 +257,31 @@ static void test_handling_and_radix_helpers() {
         }
         check(sf.hit && acc == "abc", "StopFilter: handles 1-byte streaming stop boundary");
         check(sf.flush().empty(), "StopFilter: empty flush after 1-byte hit");
+    }
+
+    // 6. Multi-arch GPU dispatch resolution across Ampere/Ada/Hopper/Blackwell
+    {
+        auto a100 = gpu::resolve_profile(80, "NVIDIA A100-SXM4-80GB");
+        auto r3090 = gpu::resolve_profile(86, "NVIDIA GeForce RTX 3090");
+        auto r4090 = gpu::resolve_profile(89, "NVIDIA GeForce RTX 4090");
+        auto h100 = gpu::resolve_profile(90, "NVIDIA H100 80GB HBM3");
+        auto b200 = gpu::resolve_profile(100, "NVIDIA B200");
+        auto b300 = gpu::resolve_profile(103, "NVIDIA B300");
+        auto r5070ti = gpu::resolve_profile(120, "NVIDIA GeForce RTX 5070 Ti");
+        check(a100.arch == gpu::GpuArch::AmpereA100 && !a100.has_hw_e4m3 && a100.gemm_tc_bm_large == 128 && !a100.is_consumer_geforce,
+              "arch_dispatch: sm_80 maps to AmpereA100 (128 BM, SW E4M3)");
+        check(r3090.arch == gpu::GpuArch::AmpereGA10x && r3090.is_consumer_geforce && r3090.gemm_tc_bm_large == 64,
+              "arch_dispatch: sm_86 maps to AmpereGA10x GeForce (64 BM)");
+        check(r4090.arch == gpu::GpuArch::Ada && r4090.has_hw_e4m3 && !r4090.has_nvfp4 && !r4090.has_wgmma,
+              "arch_dispatch: sm_89 maps to Ada (HW E4M3, no FP4/WGMMA)");
+        check(h100.arch == gpu::GpuArch::Hopper && h100.has_wgmma && h100.has_tma && !h100.has_nvfp4,
+              "arch_dispatch: sm_90 maps to Hopper (WGMMA+TMA, no FP4)");
+        check(b200.arch == gpu::GpuArch::BlackwellDC && b200.has_tcgen05 && b200.has_tmem && !b200.is_sm103,
+              "arch_dispatch: sm_100 maps to BlackwellDC (tcgen05+TMEM)");
+        check(b300.arch == gpu::GpuArch::BlackwellDC && b300.has_tcgen05 && b300.is_sm103,
+              "arch_dispatch: sm_103 maps to BlackwellDC (is_sm103)");
+        check(r5070ti.arch == gpu::GpuArch::BlackwellRTX && r5070ti.has_mma_block_scale && !r5070ti.has_tcgen05 && r5070ti.is_consumer_geforce,
+              "arch_dispatch: sm_120 maps to BlackwellRTX (mma.sync block_scale, no tcgen05)");
     }
 }
 
