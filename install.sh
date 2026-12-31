@@ -1,31 +1,22 @@
 #!/usr/bin/env bash
 # install.sh — One-liner & scriptable native Linux onboarding for NimbleChonk.
 # Quick install: curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh | bash
+# Installs the prebuilt release binary by default (no compiler needed).
 # Usage: ./install.sh [--models 1,2|base,heretic,3bpw|skip] [--active base|heretic|3bpw]
 #                     [--models-dir DIR] [--setup-pi] [--tune] [--fastfiles] [--jobs N]
+#                     [--version TAG] [--from-source]
 set -euo pipefail
 
-# Self-bootstrap when piped via `curl -fsSL .../install.sh | bash` outside a local clone
+REPO="${NC_REPO:-hamb1y/nimblechonk}"
+INSTALL_DIR="${NC_INSTALL_DIR:-$HOME/nimblechonk}"
+# ROOT is the install/support directory (contains bin/nimblechonk, LICENSE, config/).
+ROOT="$INSTALL_DIR"
+# When run from a local checkout, prefer its config/scripts over fetching from GitHub.
 SCRIPT_SRC="${BASH_SOURCE[0]:-}"
 if [[ -n "$SCRIPT_SRC" && -f "$SCRIPT_SRC" ]]; then
-  ROOT="$(cd "$(dirname "$SCRIPT_SRC")" && pwd)"
+  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_SRC")" && pwd)"
 else
-  ROOT=""
-fi
-if [[ -z "$ROOT" || ! -f "$ROOT/CMakeLists.txt" ]]; then
-  INSTALL_DIR="${NC_INSTALL_DIR:-$HOME/nimblechonk}"
-  if ! command -v git >/dev/null 2>&1; then
-    echo "ERROR: 'git' is required for one-liner install." >&2
-    exit 1
-  fi
-  if [[ -d "$INSTALL_DIR/.git" ]]; then
-    echo "==> Updating existing NimbleChonk checkout in $INSTALL_DIR..."
-    git -C "$INSTALL_DIR" pull --ff-only
-  else
-    echo "==> Cloning NimbleChonk into $INSTALL_DIR..."
-    git clone https://github.com/hamb1y/nimblechonk.git "$INSTALL_DIR"
-  fi
-  exec bash "$INSTALL_DIR/install.sh" "$@"
+  SCRIPT_DIR=""
 fi
 
 # Detect interactive terminal even when invoked via `curl ... | bash`
@@ -38,11 +29,13 @@ fi
 SETUP_PI=0
 RUN_TUNE=0
 BUILD_FASTFILES=0
+FROM_SOURCE=0
 BUILD_JOBS=6
 MODELS_ARG=""
 ACTIVE_ARG=""
 AUTO_UPDATE_ARG=""
 EXTENDED_TELEM_ARG=""
+VERSION_ARG="${NC_VERSION:-}"
 MODELS_DIR="${NC_MODELS_DIR:-$HOME/models}"
 
 # Model catalog: key | display_label | hf_repo | dir_name | config_model_name | size_note
@@ -95,14 +88,18 @@ while [[ $# -gt 0 ]]; do
     --tune)       RUN_TUNE=1; shift ;;
     --fastfiles)  BUILD_FASTFILES=1; shift ;;
     --jobs|-j)    BUILD_JOBS="${2:-6}"; shift 2 ;;
+    --version)    VERSION_ARG="${2:-}"; shift 2 ;;
+    --from-source) FROM_SOURCE=1; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
 
-Builds nimblechonk + tools (-j6 safe default), links ~/.local/bin/nimblechonk,
+Downloads the prebuilt NimbleChonk release binary (default), links ~/.local/bin/nimblechonk,
 lets you install one or multiple models, and configures ~/.config/nimblechonk/config.yaml.
 
 Options:
+  --version TAG     Release tag to install (default: latest GitHub release, e.g. v1.4.0)
+  --from-source     Build from a local/source checkout instead of downloading a release binary
   --models LIST     Models to download (comma-separated keys or numbers: 1|base, 2|heretic, 3|3bpw, all, or skip)
   --active MODEL    Set active model in config.yaml (1|base, 2|heretic, 3|3bpw)
   --models-dir DIR  Directory where models are stored (default: ~/models)
@@ -110,8 +107,8 @@ Options:
   --extended-telemetry VAL Enable or disable opt-in extended telemetry (yes|no)
   --setup-pi        Configure Pi coding agent (~/.pi/agent/models.json) for http://127.0.0.1:4001/v1
   --tune            Apply safe Linux low-latency limits, performance governor, and IRQ steering (sudo)
-  --fastfiles       Build compact AVX-512 experts2.ncx arena into data/ (requires ~95 GB temp space)
-  --jobs, -j N      Parallel Ninja build jobs (default: 6)
+  --fastfiles       Build compact AVX-512 experts2.ncx arena into data/ (requires source build + ~95 GB temp space)
+  --jobs, -j N      Parallel Ninja build jobs for --from-source (default: 6)
 EOF
       exit 0
       ;;
@@ -272,36 +269,108 @@ cfg_path.write_text("".join(out))
 PY
 }
 
-echo "==> Checking prerequisites..."
-for cmd in g++ cmake ninja python3; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "ERROR: missing required tool '$cmd'" >&2
-    exit 1
-  fi
-  echo "  [ok] $cmd: $(command -v "$cmd")"
-done
+RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
+RELEASES_BASE="https://github.com/${REPO}/releases/download"
 
-if pkg-config --exists liburing 2>/dev/null || [[ -f /usr/include/liburing.h ]]; then
-  echo "  [ok] liburing detected"
-else
-  echo "ERROR: liburing headers not found." >&2
-  echo "  Arch:   sudo pacman -S liburing libpng libjpeg-turbo libwebp" >&2
-  echo "  Ubuntu: sudo apt install liburing-dev libpng-dev libjpeg-dev libwebp-dev" >&2
-  echo "  Fedora: sudo dnf install liburing-devel libpng-devel libjpeg-turbo-devel libwebp-devel" >&2
-  exit 1
-fi
-
-for hdr in png.h jpeglib.h webp/decode.h; do
-  if [[ -f "/usr/include/$hdr" || -f "/usr/local/include/$hdr" ]]; then
-    echo "  [ok] $hdr detected (CPU vision)"
+fetch_stdout() {
+  local url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO- "$url"
   else
-    echo "ERROR: missing image decoder header '/usr/include/$hdr' (needed for native CPU vision)." >&2
-    echo "  Arch:   sudo pacman -S libpng libjpeg-turbo libwebp" >&2
-    echo "  Ubuntu: sudo apt install libpng-dev libjpeg-dev libwebp-dev" >&2
-    echo "  Fedora: sudo dnf install libpng-devel libjpeg-turbo-devel libwebp-devel" >&2
+    echo "ERROR: curl or wget is required to download release files." >&2
+    return 1
+  fi
+}
+
+download_file() {
+  local url="$1" dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 --progress-bar -o "$dest" "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --show-progress -O "$dest" "$url"
+  else
+    echo "ERROR: curl or wget is required to download release files." >&2
+    return 1
+  fi
+}
+
+echo "==> Checking prerequisites..."
+if [[ "$FROM_SOURCE" -eq 1 ]]; then
+  for cmd in g++ cmake ninja git python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "ERROR: missing required tool '$cmd'" >&2
+      exit 1
+    fi
+    echo "  [ok] $cmd: $(command -v "$cmd")"
+  done
+
+  if pkg-config --exists liburing 2>/dev/null || [[ -f /usr/include/liburing.h ]]; then
+    echo "  [ok] liburing detected"
+  else
+    echo "ERROR: liburing headers not found." >&2
+    echo "  Arch:   sudo pacman -S liburing libpng libjpeg-turbo libwebp" >&2
+    echo "  Ubuntu: sudo apt install liburing-dev libpng-dev libjpeg-dev libwebp-dev" >&2
+    echo "  Fedora: sudo dnf install liburing-devel libpng-devel libjpeg-turbo-devel libwebp-devel" >&2
     exit 1
   fi
-done
+
+  for hdr in png.h jpeglib.h webp/decode.h; do
+    if [[ -f "/usr/include/$hdr" || -f "/usr/local/include/$hdr" ]]; then
+      echo "  [ok] $hdr detected (CPU vision)"
+    else
+      echo "ERROR: missing image decoder header '/usr/include/$hdr' (needed for native CPU vision)." >&2
+      echo "  Arch:   sudo pacman -S libpng libjpeg-turbo libwebp" >&2
+      echo "  Ubuntu: sudo apt install libpng-dev libjpeg-dev libwebp-dev" >&2
+      echo "  Fedora: sudo dnf install libpng-devel libjpeg-turbo-devel libwebp-devel" >&2
+      exit 1
+    fi
+  done
+else
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: missing required tool 'python3'" >&2
+    exit 1
+  fi
+  echo "  [ok] python3: $(command -v python3)"
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+    echo "ERROR: curl or wget is required to download the release binary." >&2
+    exit 1
+  fi
+  for cmd in tar xz; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "ERROR: missing required tool '$cmd' (needed to unpack the release archive)" >&2
+      exit 1
+    fi
+  done
+
+  if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+    echo "ERROR: prebuilt binaries are currently available for Linux x86_64 only (detected $(uname -s) $(uname -m))." >&2
+    echo "       Use --from-source or grab the Windows zip from the GitHub release page." >&2
+    exit 1
+  fi
+
+  MISSING_LIBS=()
+  if command -v ldconfig >/dev/null 2>&1; then
+    LDC_CACHE="$(ldconfig -p 2>/dev/null || true)"
+    for lib in liburing libpng libjpeg libwebp; do
+      if grep -q "$lib" <<<"$LDC_CACHE"; then
+        echo "  [ok] $lib runtime detected"
+      else
+        MISSING_LIBS+=("$lib")
+      fi
+    done
+  else
+    echo "  [warn] ldconfig not found; cannot verify runtime libraries"
+  fi
+  if [[ "${#MISSING_LIBS[@]}" -gt 0 ]]; then
+    echo "ERROR: missing runtime libraries: ${MISSING_LIBS[*]}" >&2
+    echo "  Arch:   sudo pacman -S liburing libpng libjpeg-turbo libwebp" >&2
+    echo "  Ubuntu: sudo apt install liburing2 libpng16-16 libjpeg-turbo8 libwebp7" >&2
+    echo "  Fedora: sudo dnf install liburing libpng libjpeg-turbo libwebp" >&2
+    exit 1
+  fi
+fi
 
 if grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null; then
   echo "  [ok] CPU AVX-512 detected"
@@ -319,20 +388,78 @@ else
   echo "  [warn] libcuda.so.1 not found in standard paths (CPU-only tests still work)."
 fi
 
-echo "==> Configuring & building NimbleChonk (CMake + Ninja, -j${BUILD_JOBS})..."
-cmake -S "$ROOT" -B "$ROOT/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build "$ROOT/build" -j"${BUILD_JOBS}"
+TEMPLATE_SRC=""
+if [[ "$FROM_SOURCE" -eq 1 ]]; then
+  if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/CMakeLists.txt" ]]; then
+    if [[ -d "$INSTALL_DIR/.git" ]]; then
+      echo "==> Updating existing NimbleChonk checkout in $INSTALL_DIR..."
+      git -C "$INSTALL_DIR" pull --ff-only
+    else
+      echo "==> Cloning NimbleChonk into $INSTALL_DIR..."
+      git clone "https://github.com/${REPO}.git" "$INSTALL_DIR"
+    fi
+    SCRIPT_DIR="$INSTALL_DIR"
+  fi
+  echo "==> Configuring & building NimbleChonk from source (CMake + Ninja, -j${BUILD_JOBS})..."
+  cmake -S "$SCRIPT_DIR" -B "$INSTALL_DIR/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$INSTALL_DIR/build" -j"${BUILD_JOBS}"
+  mkdir -p "$INSTALL_DIR/bin"
+  install -m 0755 "$INSTALL_DIR/build/nimblechonk" "$INSTALL_DIR/bin/nimblechonk"
+  TEMPLATE_SRC="$SCRIPT_DIR/config/nimblechonk.example.yaml"
+else
+  TAG="$VERSION_ARG"
+  if [[ -z "$TAG" ]]; then
+    echo "==> Checking latest NimbleChonk release..."
+    TAG="$(fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))')"
+    if [[ -z "$TAG" ]]; then
+      echo "ERROR: could not determine the latest release tag from GitHub." >&2
+      exit 1
+    fi
+  fi
+  [[ "$TAG" == v* ]] || TAG="v${TAG}"
+  ASSET="nimblechonk-${TAG}-linux-x86_64.tar.xz"
+  URL="${RELEASES_BASE}/${TAG}/${ASSET}"
+  echo "==> Downloading NimbleChonk ${TAG} prebuilt binary (${ASSET})..."
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  download_file "$URL" "$TMP_DIR/$ASSET"
+  if fetch_stdout "${RELEASES_BASE}/${TAG}/SHA256SUMS" > "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
+    if (cd "$TMP_DIR" && grep -E "[[:space:]]${ASSET}\$" SHA256SUMS | sha256sum -c -); then
+      echo "  [ok] SHA256 verified"
+    else
+      echo "ERROR: SHA256 verification failed for $ASSET" >&2
+      exit 1
+    fi
+  else
+    echo "  [warn] SHA256SUMS not published for ${TAG}; skipping checksum verification"
+  fi
+  tar -xJf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
+  mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/config"
+  install -m 0755 "$TMP_DIR/nimblechonk" "$INSTALL_DIR/bin/nimblechonk"
+  if [[ -f "$TMP_DIR/LICENSE" ]]; then
+    cp -f "$TMP_DIR/LICENSE" "$INSTALL_DIR/LICENSE"
+  fi
+  if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/config/nimblechonk.example.yaml" ]]; then
+    TEMPLATE_SRC="$SCRIPT_DIR/config/nimblechonk.example.yaml"
+  else
+    echo "==> Fetching default config template..."
+    fetch_stdout "${RAW_BASE}/config/nimblechonk.example.yaml" > "$INSTALL_DIR/config/nimblechonk.example.yaml"
+    TEMPLATE_SRC="$INSTALL_DIR/config/nimblechonk.example.yaml"
+  fi
+  rm -rf "$TMP_DIR"
+  trap - EXIT
+fi
 
 echo "==> Installing symlink ~/.local/bin/nimblechonk..."
 mkdir -p "$HOME/.local/bin"
-ln -sf "$ROOT/build/nimblechonk" "$HOME/.local/bin/nimblechonk"
+ln -sf "$INSTALL_DIR/bin/nimblechonk" "$HOME/.local/bin/nimblechonk"
 
 CFG_DIR="$HOME/.config/nimblechonk"
 CFG_FILE="$CFG_DIR/config.yaml"
 if [[ ! -f "$CFG_FILE" ]]; then
   echo "==> Writing default config to $CFG_FILE..."
   mkdir -p "$CFG_DIR"
-  cp "$ROOT/config/nimblechonk.example.yaml" "$CFG_FILE"
+  cp "$TEMPLATE_SRC" "$CFG_FILE"
 else
   echo "  [ok] Keeping existing $CFG_FILE"
 fi
@@ -470,15 +597,26 @@ fi
 
 if [[ "$RUN_TUNE" -eq 1 ]]; then
   echo "==> Running scripts/tune-linux.sh (sudo)..."
-  sudo "$ROOT/scripts/tune-linux.sh"
+  TUNE_SCRIPT="$INSTALL_DIR/scripts/tune-linux.sh"
+  if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/scripts/tune-linux.sh" ]]; then
+    TUNE_SCRIPT="$SCRIPT_DIR/scripts/tune-linux.sh"
+  elif [[ ! -f "$TUNE_SCRIPT" ]]; then
+    mkdir -p "$INSTALL_DIR/scripts"
+    fetch_stdout "${RAW_BASE}/scripts/tune-linux.sh" > "$TUNE_SCRIPT"
+  fi
+  sudo bash "$TUNE_SCRIPT"
 fi
 
 if [[ "$BUILD_FASTFILES" -eq 1 ]]; then
+  if [[ ! -x "$INSTALL_DIR/build/xf_expfile2" ]]; then
+    echo "ERROR: --fastfiles requires a --from-source build (build/xf_expfile2 not found)." >&2
+    exit 1
+  fi
   echo "==> Building compact AVX-512 experts2.ncx arena..."
-  mkdir -p "$ROOT/data"
+  mkdir -p "$INSTALL_DIR/data"
   CKPT=$(python3 -c 'import os,re,pathlib; m=re.search(r"checkpoint:\s*\"([^\"]+)\"", pathlib.Path("'"$CFG_FILE"'").read_text()); print(os.path.expanduser(m.group(1) if m else "~/models/heretic-mxfp4"))')
-  NC_CKPT="$CKPT" "$ROOT/build/xf_expfile2" build --out "$ROOT/data/experts2.ncx"
-  echo "  [ok] Built $ROOT/data/experts2.ncx"
+  NC_CKPT="$CKPT" "$INSTALL_DIR/build/xf_expfile2" build --out "$INSTALL_DIR/data/experts2.ncx"
+  echo "  [ok] Built $INSTALL_DIR/data/experts2.ncx"
 fi
 
 if [[ "$SETUP_PI" -eq 1 ]]; then
@@ -603,7 +741,7 @@ fi
 
 echo ""
 echo "NimbleChonk installed successfully!"
-echo "  Binary:  ~/.local/bin/nimblechonk -> $ROOT/build/nimblechonk"
+echo "  Binary:  ~/.local/bin/nimblechonk -> $INSTALL_DIR/bin/nimblechonk"
 echo "  Config:  $CFG_FILE"
 echo "  Console: http://127.0.0.1:4001/  (JSON stats: /api/stats)"
 echo "  Start:   nimblechonk serve"
