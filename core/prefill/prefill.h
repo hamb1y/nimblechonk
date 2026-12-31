@@ -165,7 +165,12 @@ struct Options {
     // gemm_order 1, requests of this many tokens or more (0 = never): the weights of the dense products are decoded once per
     // block and segment (gpu::gemm_mv_weights, 125 MB on the Nano model). Same bits, faster products; below, the SSD decides
     // the time and the memory serves the experts better.
+#ifdef NC_HIP
+    // On RX 6800 the scratch space pays off at one full micro-batch (M=2048): FP8 8.5 -> 10.6 TFLOPS, BF16 9.4 -> 10.6.
+    int mv_decode_min = 2048;
+#else
     int mv_decode_min = 8192;
+#endif
     // column-stored FFN matrices (gpu::mat_upload_cols; the engine's single-launch FFN): bytes of the row-major copy the
     // pass makes at a time. A matrix that fits is copied once per block visit; a larger one by row ranges, for every
     // product. Results do not depend on it (tests lower it to reach the row-range path on small models).

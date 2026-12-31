@@ -267,7 +267,6 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                                          ? ram_limit_gib
                                          : std::max(0.0, total_ram_gib - ram_reserve_soft_gib);
     ram_limit_gib = eff_ram_limit_gib;
-    const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
 #ifdef NC_HIP
     // Each growing host cache is replaced before its old allocation can be freed. Leave room for
     // the remaining rows and one overlapping allocation. Fixed-size caches are already resident.
@@ -290,7 +289,14 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     ram -= (double)std::max(0, std::min(eo.emb_cache, c.vocab) - 5120) * (double)c.dim * 2.0;
     ram = std::max(0.0, ram);
 
+#ifdef NC_HIP
+    // Tiers caps the arena at one slot per managed expert using the actual record stride.
+    // Slots not needed by load_initial() can take slab evictions as prefill and KV grow.
+    to.ram_bytes = (size_t)ram;
+#else
+    const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
     to.ram_bytes = (size_t)std::min(rest, ram);
+#endif
     to.vram_slots = eo.vram_slots;
     to.usage_path = resolve_path(root_dir, cfg.tiering.usage_path);
     to.n_moe = 0;
@@ -341,6 +347,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
         }
     }
 
+#ifndef NC_HIP
     if (eo.verbose) {
         size_t ram_exp = to.ram_bytes / rec;
         size_t ssd_exp = n_exp - (size_t)eo.vram_slots - std::min(n_exp - (size_t)eo.vram_slots, ram_exp);
@@ -349,9 +356,23 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                    (double)to.ram_bytes / gib, ram_exp, (double)ms.ullAvailPhys / gib,
                    eff_ram_limit_gib, ssd_exp);
     }
+#endif
 
     tiers.reset(new Tiers(ck, eng->slab(), *cpu, to));
     tiers->load_initial();
+#ifdef NC_HIP
+    const int ram_slots = tiers->n_ram_slots();
+    to.ram_bytes = (size_t)ram_slots * tiers->ram_stride();
+    if (eo.verbose) {
+        const int managed = tiers->n_managed();
+        const int vram_exp = std::min(tiers->n_vram_slots(), managed);
+        const int loaded = (int)tiers->stats().load_experts;
+        const int ram_exp = loaded - vram_exp;
+        server_log("tiers: %d experts: %d VRAM (%.2f GB), %.2f GiB RAM (%d resident, %d spare slots, %.1f GiB avail before allocation, cap %.1f GiB), %d SSD",
+                   managed, vram_exp, (double)vram_exp * (double)rec / 1e9, (double)to.ram_bytes / gib,
+                   ram_exp, ram_slots - ram_exp, (double)ms.ullAvailPhys / gib, eff_ram_limit_gib, managed - loaded);
+    }
+#endif
     if (eo.lookahead > 0 && (size_t)tiers->n_vram_slots() + (size_t)tiers->n_ram_slots() >= n_exp) {
         eng->set_lookahead(false);
     }
@@ -515,7 +536,18 @@ void Runtime::update_telemetry(Telemetry& tele) {
             if (h > 0.0f) cell_heat[idx] += h;
         }
     }
+#ifdef NC_HIP
+    // Count residents, not spare slots: the RAM arena can cover the entire bank alongside the slab.
+    int vslots = 0, rslots = 0;
+#else
+    const int vslots = tiers->n_vram_slots();
+    const int rslots = tiers->n_ram_slots();
+#endif
     for (int i = 0; i < n_cells; ++i) {
+#ifdef NC_HIP
+        vslots += sv[i];
+        rslots += sr[i];
+#endif
         if (cell_heat[i] > max_h) max_h = cell_heat[i];
     }
     if (max_h > 0.0f) {
@@ -527,8 +559,6 @@ void Runtime::update_telemetry(Telemetry& tele) {
     }
 
     auto st = tiers->stats();
-    const int vslots = tiers->n_vram_slots();
-    const int rslots = tiers->n_ram_slots();
     const int sslots = std::max(0, n_man - vslots - rslots);
     const double gib = 1024.0 * 1024.0 * 1024.0;
     double vfree = (double)gpu::mem_free() / gib;

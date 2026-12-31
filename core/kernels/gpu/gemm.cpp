@@ -699,7 +699,13 @@ extern "C" __global__ void gemx_dec(const unsigned char* __restrict__ W, long lo
                 o[0] = make_uint4(h[0], h[1], h[2], h[3]); o[1] = make_uint4(h[4], h[5], h[6], h[7]);
 #endif
             }
-            const size_t b = ((size_t)r0 * np + (size_t)w * BN + i) * 64 + lane;
+#ifdef NC_HIP
+            // Apply the self-inverse row permutation once so gemx reads contiguous lanes on every reuse.
+            const int row = i ^ (lane & 3);
+#else
+            const int row = i;
+#endif
+            const size_t b = ((size_t)r0 * np + (size_t)w * BN + row) * 64 + lane;
             WB[b] = o[0]; WB[b + 32] = o[1];
 #if SCL
             if (lane < 16) SB[(((size_t)r0 * np + (size_t)w * BN + (i & ~3)) * 4 + lane) * 4 + ((i ^ lane) & 3)] = sc;
@@ -784,7 +790,12 @@ extern "C" __global__ void __launch_bounds__(NT) gemx(
 #endif
 #pragma unroll
             for (int j = 0; j < UJ; ++j) {
-                const int n = (jb + (j & ~3)) + ((j ^ lane) & 3), k = (j + 3) & 3;      // k: place of the output before in its four
+#ifdef NC_HIP
+                const int n = jb + j;
+#else
+                const int n = (jb + (j & ~3)) + ((j ^ lane) & 3);
+#endif
+                const int k = (j + 3) & 3;                               // place of the output before in its four
                 const uint4 a = wt[(n * 2) * 32], b = wt[(n * 2 + 1) * 32];
                 const u32 z[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
                 float p[RR][2];

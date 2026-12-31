@@ -76,10 +76,7 @@ static float mv_ref(const HostMat& h, int r, const float* row, const float* x, i
     return sum;
 }
 
-static void dense(MatKind kind) {
-    // Indexer-width projection; both dimensions of the prefill output have partial tiles.
-    constexpr int cols = 3072, rows = 132, B = 3, M = 67;
-    std::mt19937 rng(31);
+static HostMat dense_weights(MatKind kind, int rows, int cols, std::mt19937& rng) {
     std::uniform_real_distribution<float> sample(-1, 1);
     const bool fp8 = kind == MatKind::FP8;
     HostMat h{kind, rows, cols};
@@ -97,6 +94,16 @@ static void dense(MatKind kind) {
             std::memcpy(h.w.data() + 2 * i, &w, sizeof(w));
         }
     }
+    return h;
+}
+
+static void dense(MatKind kind) {
+    // Indexer-width projection; both dimensions of the prefill output have partial tiles.
+    constexpr int cols = 3072, rows = 132, B = 3, M = 67;
+    std::mt19937 rng(31);
+    std::uniform_real_distribution<float> sample(-1, 1);
+    const bool fp8 = kind == MatKind::FP8;
+    const auto h = dense_weights(kind, rows, cols, rng);
     Floats x(M * cols), seq(M * rows), mv(B * rows), mv1(rows), row(cols);
     if (fp8) {
         // Exact half-grid ratios keep reciprocal rounding away from half-way cases.
@@ -130,6 +137,55 @@ static void dense(MatKind kind) {
     gpu::fill8(Y, 0xff, mv.size() * sizeof(float));
     gpu::gemm(W, X, Y, M);
     check(fp8 ? "FP8 prefill GEMM" : "BF16 prefill GEMM", Y, seq);
+    gpu::release(Y);
+    gpu::release(X);
+    gpu::mat_release(W);
+}
+
+static void staged_mv(MatKind kind, bool tiny = false) {
+    // Nonzero row offset, partial M/N tiles and a final short group of 32-column blocks.
+    constexpr int r0 = 3, rows = 269, M = 67;
+    const int cols = kind == MatKind::BF16 ? 1280 : 1792;
+    const char* name = tiny ? "FP8 tiny" : kind == MatKind::FP8 ? "FP8" : "BF16";
+    std::mt19937 rng(59);
+    auto W = gpu::mat_upload(dense_weights(kind, r0 + rows, cols, rng));
+    const size_t scratch_bytes = 256 * 2048 * sizeof(float), weight_bytes = gpu::gemm_mv_weights_bytes(W, tiny);
+    const auto scratch = gpu::alloc(scratch_bytes), weights = gpu::alloc(weight_bytes);
+    gpu::gemm_mv_scratch(scratch, scratch_bytes);
+
+    const auto X = gpu::alloc_n<float>(M * cols), Y = gpu::alloc_n<float>(M * rows);
+    const unsigned flags = gpu::GEMM_MV | (tiny ? gpu::GEMM_TINY : 0u);
+    auto product = [&](const Floats& x) {
+        gpu::upload(X, x.data(), x.size() * sizeof(float));
+        gpu::fill8(Y, 0xff, M * rows * sizeof(float));
+        gpu::gemm_range(W, r0, rows, X, cols, Y, rows, M, flags);
+        return gpu::download_vec<float>(Y, M * rows);
+    };
+    Floats inputs[2], want[2];
+    std::uniform_real_distribution<float> sample(-1, 1);
+    for (int b = 0; b < 2; ++b) {
+        inputs[b].resize(M * cols);
+        for (float& v : inputs[b]) v = sample(rng) * (tiny && b ? 0x1p-110f : 1.0f);
+        want[b] = product(inputs[b]);  // wide GEMM_MV without decoded weights
+    }
+
+    gpu::gemm_mv_weights(weights, weight_bytes);
+    long long cold = 0;
+    for (int b = 0; b < 2; ++b) {
+        const auto before = gpu::gemm_launch_count();
+        const auto got = product(inputs[b]);  // same W and X addresses, new activations on the cache hit
+        const auto launches = gpu::gemm_launch_count() - before;
+        if (!b) cold = launches;
+        else if (launches >= cold) die("%s GEMM_MV: no decoded weight reuse", name);
+        for (size_t i = 0; i < got.size(); ++i)
+            if (!std::isfinite(got[i]) || std::memcmp(&got[i], &want[b][i], sizeof(float)))
+                die("%s GEMM_MV pass %d[%zu]: staged %a, unstaged %a", name, b, i, got[i], want[b][i]);
+    }
+    std::printf("[PASS] %s GEMM_MV: cold and warm decoded weights, bit-exact\n", name);
+    gpu::gemm_mv_weights(0, 0);
+    gpu::gemm_mv_scratch(0, 0);
+    gpu::release(weights);
+    gpu::release(scratch);
     gpu::release(Y);
     gpu::release(X);
     gpu::mat_release(W);
@@ -222,6 +278,9 @@ int main() {
     std::printf("device: %s\n", gpu::device_name());
     dense(MatKind::BF16);
     dense(MatKind::FP8);
+    staged_mv(MatKind::BF16);
+    staged_mv(MatKind::FP8);
+    staged_mv(MatKind::FP8, true);
     experts();
     attention();
     return 0;
