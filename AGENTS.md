@@ -56,6 +56,8 @@ Quants are named **`CR[size]`**, where `[size]` is total disk size in **GiB excl
 
 ## 3. Non-Negotiable Engineering Rules
 
+**Keep the codebase lean.** Fix the cause with the smallest tested change. Reuse existing code and libraries. Avoid speculative abstractions, duplicate helpers and one-off diagnostics. Keep temporary probes and generated results outside the repository.
+
 1. **Truthfulness & verification:** Never invent numbers, KLD scores, tok/s measurements, or test results. Report exact command outputs, exact pass/fail counts, and clearly label any analytical estimates as `[Estimated]`.
 2. **Exactness & parity gate:**
    - Lossless/fast-path engine optimizations MUST prove **greedy `temp=0` token parity** (exact match or SHA256 match) against the baseline commit.
@@ -70,6 +72,6 @@ Quants are named **`CR[size]`**, where `[size]` is total disk size in **GiB excl
    - Keep `LICENSE` (BSD 3-Clause) and `NOTICE` (ChonkStream MIT + third-party attributions) accurate and intact.
 7. **GPU, RAM & cloud discipline:**
    - **Always run `nvidia-smi` before launching GPU tests, benchmarks, or quantizers** to avoid colliding with or OOMing another agent or the user's desktop.
-   - Respect desktop RAM/VRAM headroom.
+   - Check available RAM, VRAM and memory pressure before each model load. Run Linux benchmarks in a memory-limited cgroup with swap disabled. Stop on pressure, and never overlap a model run with a build or another heavy job.
    - If using Google Colab (`colab` CLI) or cloud GPUs, minimize hours and **immediately terminate/stop the runtime as soon as the job finishes**.
 8. **Document everything:** Every architecture refactor, bug audit, optimization pass, or quantization experiment must be documented clearly in `docs/` alongside the code.

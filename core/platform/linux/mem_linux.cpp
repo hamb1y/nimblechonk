@@ -59,9 +59,9 @@ bool vm_decommit(void* ptr, size_t bytes) {
 }
 
 bool vm_lock(void* ptr, size_t bytes, uint32_t* sys_err) {
-    if (ptr && bytes > 0) {
-        (void)::madvise(ptr, bytes, MADV_WILLNEED);
-        (void)::mlock(ptr, bytes); // best-effort: do not fail when RLIMIT_MEMLOCK is low
+    if (bytes && ::mlock(ptr, bytes) != 0) {
+        if (sys_err) *sys_err = static_cast<uint32_t>(errno);
+        return false;
     }
     if (sys_err) *sys_err = 0;
     return true;
@@ -83,7 +83,7 @@ void aligned_free(void* ptr) {
 }
 
 WorkingSetState query_working_set() {
-    return WorkingSetState{64ull << 20, 24ull << 30, true};
+    return {};  // Linux has no adjustable Windows working-set quota.
 }
 
 bool set_working_set(size_t /*min_bytes*/, size_t /*max_bytes*/, uint32_t* sys_err) {

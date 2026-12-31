@@ -4,10 +4,11 @@ import io
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from compare_draft import sample, summarize
+from compare_draft import guarded_command, sample, summarize
 
 
 def make_row(mode, output=5):
@@ -25,6 +26,17 @@ class CompareDraft(unittest.TestCase):
         self.assertNotIn("output_ids", row)
         self.assertEqual(row["misses_per_token"], 3)
         self.assertEqual(row["decode_tps"], 2)
+
+    @patch("compare_draft.sys.platform", "linux")
+    def test_memory_guard(self):
+        for gib, pressure in ((15, 0), (27, 2)):
+            with patch.object(Path, "read_text", side_effect=[f"MemAvailable: {gib << 20} kB", f"some avg10={pressure}"]):
+                with self.assertRaises(SystemExit):
+                    guarded_command(["bench"])
+        with patch.object(Path, "read_text", side_effect=["MemAvailable: 28311552 kB", "some avg10=0.00"]):
+            command = guarded_command(["bench"])
+            self.assertIn("MemoryMax=16G", command)
+            self.assertIn("MemorySwapMax=0", command)
 
     def test_parity(self):
         with contextlib.redirect_stdout(io.StringIO()):

@@ -11,7 +11,7 @@ void* vm_alloc(size_t bytes, uint32_t* sys_err = nullptr);
 bool vm_free(void* ptr, size_t bytes = 0);
 bool vm_decommit(void* ptr, size_t bytes);
 
-// Pin pages into physical RAM (best-effort mlock + MADV_WILLNEED on Linux; VirtualLock on Win32).
+// True only if the OS locked the requested pages.
 bool vm_lock(void* ptr, size_t bytes, uint32_t* sys_err = nullptr);
 void vm_unlock(void* ptr, size_t bytes);
 

@@ -29,9 +29,4 @@ double host_kv_reserve_gib(Engine& eng, const EngineOptions& eo) {
     }
     return (double)(host_growth + largest_cache) / 1073741824.0;
 }
-
-IngestLimits ingest_limits(double requested, double hard_floor) {
-    // Pinned staging buffers cannot be reclaimed during ingest.
-    return {std::max(requested, hard_floor), hard_floor, hard_floor};
-}
 }

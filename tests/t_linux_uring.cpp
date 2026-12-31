@@ -2,7 +2,7 @@
 //   - Direct I/O + batched liburing AsyncIoQueue (Linux) / IOCP (Win32)
 //   - Single & 16-piece batched multi-chunk reads (submit_batch + drain_completions)
 //   - Unaligned O_DIRECT buffered fallback
-//   - Hugepage vm_alloc + best-effort vm_lock (> default 8 MiB ulimit -l)
+//   - Hugepage vm_alloc + checked vm_lock
 //   - Synthetic post_user wakeup packets, synchronous pread_exact/pwrite_exact
 //   - Partial EOF and past-EOF handling
 //   - Portable Event, random_bytes, and SHA-256
@@ -270,13 +270,19 @@ int main() {
               "unaligned O_DIRECT pread_exact fallback");
     }
 
-    // 6. Test vm_alloc + vm_lock returns true even for large allocation (32 MiB > default 8 MiB ulimit -l)
+    // 6. A denied lock must be reported to the caller.
     {
         void* vm = plat::vm_alloc(32u << 20);
-        bool locked = vm && plat::vm_lock(vm, 32u << 20);
-        check(locked, "vm_alloc + vm_lock 32 MiB returns true");
+        check(vm != nullptr, "vm_alloc");
         if (vm) {
-            plat::vm_unlock(vm, 32u << 20);
+            uint32_t error = 0;
+            bool locked = plat::vm_lock(vm, 4096, &error);
+            check(locked ? !error : error != 0, "vm_lock reports OS status");
+            if (locked) plat::vm_unlock(vm, 4096);
+#ifdef __linux__
+            error = 0;
+            check(!plat::vm_lock(nullptr, 4096, &error) && error != 0, "invalid mlock fails");
+#endif
             check(plat::vm_free(vm, 32u << 20), "vm_free 32 MiB");
         }
     }

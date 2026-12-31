@@ -1037,7 +1037,7 @@ struct Tiers::Impl {
             }
             // the staging buffers first (small; the reads land there), then the arena
             std::atomic<uint32_t> err{0};
-            bool stage_locked = false;
+            bool stage_locked = stage_total == 0;
             if (stage_total) {
                 uint32_t se = 0;
                 if (plat::vm_lock(stage_mem, stage_total, &se)) stage_locked = true;

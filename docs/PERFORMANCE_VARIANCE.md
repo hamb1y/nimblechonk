@@ -33,7 +33,13 @@ python tools/compare_draft.py --prompt-file long.txt --out long.jsonl
 python tools/compare_draft.py --read short.jsonl
 ```
 
-The runner uses fresh temporary usage files, disables radix reuse, forces greedy sampling and reverses the four modes in round two. Compiler and OS caches can persist. Passes 2 and 3 are warm-up. Summary speeds and slots are medians, pair counts and extra reads are totals. The runner stores hashes of input and output IDs. Direct `bench --bench-json` prints raw IDs to stdout, which can reveal text. Keep that output private.
+On Linux the comparison runner requires systemd user scopes, cgroup v2 memory controls and /proc/pressure/memory. Before each load it checks for at least 16 GiB available and less than 1% memory stall time over the last ten seconds. Each process gets at most 16 GiB, leaving at least 8 GiB of the initial available RAM outside its budget, with swap disabled for that scope.
+
+Direct `bench` and `sweep` runs cap the pageable expert cache at 8 GiB by default. Larger configured caches are limited to half the available RAM and must leave at least 10 GiB for other allocations and the desktop. The GPU reserve is at least 2 GiB. These cache limits alone do not cap total process memory. For direct Linux runs use a memory-limited scope with swap disabled too.
+
+A previous run exhausted physical memory and the kernel logged zram write failures and filesystem stalls. Linux previously reported successful locks even when mlock failed. With locking enabled, the tier manager now shrinks the arena to what it actually locked or stops if a step cannot fit. Check `ulimit -l` when comparing cache sizes across machines.
+
+The runner uses fresh temporary usage files, disables radix reuse and forces greedy sampling. It stops after the first batch with divergent output. One round is the default. Use `--rounds 2` to repeat in reverse order. Compiler and OS caches can persist. Passes 2 and 3 are warm-up. Summary speeds and slots are medians, pair counts and extra reads are totals. The runner stores hashes of input and output IDs. Direct `bench --bench-json` prints raw IDs to stdout, which can reveal text. Keep that output private.
 
 Check parity first, including [issue 6](https://github.com/hamb1y/nimblechonk/issues/6). Compare plain versus head to isolate certified output speculation, then head versus MTP with 64 and 192 experts. Check that guesses ran. If the smaller bank recovers slots and decode rate while misses drop, test it on additional workloads. If both MTP modes lose with few misses, inspect rejection, replay and graph times. Use `tools/bench_api.py` separately for cached conversations. No production tuning defaults change as a result of this audit.
 

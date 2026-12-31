@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from statistics import median
 import subprocess
+import sys
 import tempfile
 
 MODES = {"plain": ("off", "off", 192), "head": ("on", "off", 192),
@@ -58,6 +59,21 @@ def summarize(rows):
     return matches
 
 
+def guarded_command(cmd):
+    if sys.platform != "linux":
+        return cmd
+    # Each mode reloads the model. Recheck headroom between processes and keep
+    # the expert arena out of swap, including RAM-backed swap devices.
+    available = next(int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
+                     if line.startswith("MemAvailable:")) >> 20
+    pressure = Path("/proc/pressure/memory").read_text().splitlines()
+    if available < 16 or any(float(line.split()[1].split("=")[1]) >= 1 for line in pressure):
+        raise SystemExit("Not enough memory headroom or recent memory stalls. Stopping before load.")
+    limit = min(16, available - 8)
+    return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={limit}G",
+            "-p", "MemorySwapMax=0", "--", *cmd]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/nimblechonk"))
@@ -65,7 +81,7 @@ def main():
     parser.add_argument("--prompt-file", type=Path)
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=6)
-    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--out", type=Path, default=Path("draft-results.jsonl"))
     parser.add_argument("--read", type=Path, help="Summarize an existing run without using a GPU")
     args = parser.parse_args()
@@ -88,7 +104,7 @@ def main():
                 cmd = base + ["--draft-head", head, "--mtp-spec", mtp, "--mtp-experts", str(experts),
                               "--usage", str(Path(directory).resolve() / f"{i}-{mode}.bin")]
                 print(f"Round {i + 1} {mode}", flush=True)
-                result = subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
+                result = subprocess.run(guarded_command(cmd), stdout=subprocess.PIPE, check=True)
                 run = [sample(line.decode(), mode, i + 1) for line in result.stdout.splitlines()
                        if line.startswith(b"NC_BENCH ")]
                 if [r["pass"] for r in run] != list(range(1, args.repeat + 1)):
@@ -97,6 +113,8 @@ def main():
                     out.write(json.dumps(row) + "\n")
                 out.flush()
                 rows.extend(run)
+                if any(r["output_sha256"] != rows[0]["output_sha256"] for r in run):
+                    return not summarize(rows)
     return not summarize(rows)
 
 

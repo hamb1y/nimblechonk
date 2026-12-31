@@ -143,7 +143,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
     io.gemm_order = 1;
     io.io_graded = true;
-    io.host_keep_ram_gb = gpu::ingest_limits(cfg.core.ingest_keep_ram_gb, ram_reserve_hard_gib).initial;
+    io.host_keep_ram_gb = std::max(cfg.core.ingest_keep_ram_gb, ram_reserve_hard_gib);
 
     gpu::init();
     if (eo.verbose) {
@@ -649,8 +649,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     size_t first = 0;
     // Engine::ingest grades the reader and segment size against available RAM.
     const double mem_avail_gib = plat::mem_available_gib();
-    const auto limits = gpu::ingest_limits(io.host_keep_ram_gb, ram_reserve_hard_gib);
-    const double ingest_min_avail_gib = limits.minimum;
+    const double ingest_min_avail_gib = ram_reserve_hard_gib;
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
 
     auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
@@ -709,7 +708,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 server_log("prefill: ingest attempt 1 returned %d/%d (%s) — retrying compact layer-major pass",
                            got, n_chunk, is.note.empty() ? "unknown reason" : is.note.c_str());
                 IngestOptions io_low = io_run;
-                io_low.host_keep_ram_gb = limits.retry;
+                io_low.host_keep_ram_gb = ram_reserve_hard_gib;
                 io_low.segment = std::min(n_chunk, 8192);
                 is = IngestStats{};
                 ++res.ingest_attempts;

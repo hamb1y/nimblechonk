@@ -1,6 +1,5 @@
 #include "gpu/policy.h"
 #include "engine/engine.h"
-#include <algorithm>
 
 namespace nc::gpu {
 bool supports_graphs() { return true; }
@@ -18,9 +17,5 @@ void configure_engine(EngineOptions& eo, int experts, bool graphs) {
 
 double host_kv_reserve_gib(Engine&, const EngineOptions& eo) {
     return eo.kv_host_kv ? 0.75 : 0.0;
-}
-
-IngestLimits ingest_limits(double requested, double hard_floor) {
-    return {std::min(requested, 0.75), std::min(0.75, hard_floor), 0.35};
 }
 }
