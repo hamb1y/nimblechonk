@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { fmt, elapsed, pct, type Metrics } from '../api';
 	import Icon from '../Icon.svelte';
 	import Resources from './Resources.svelte';
@@ -16,6 +17,45 @@
 			encoding_image: 'Encoding image',
 			generating: 'Generating'
 		}[m.state]
+	);
+	// Live chart points: append the engine's live rate on every metrics event
+	// while a request is active, so the graphs move in real time instead of
+	// only gaining a point when a request completes.
+	let decodeLive = $state<number[]>([]);
+	let prefillLive = $state<number[]>([]);
+	let lastReq = '';
+	let lastGenSeen = -1;
+	let lastPrefillSeen = -1;
+	$effect(() => {
+		const st = m.state,
+			rid = m.active_req_id,
+			gen = m.live.gen_tokens,
+			pdone = m.live.prefill_done;
+		if (rid && rid !== lastReq) {
+			lastReq = rid;
+			lastGenSeen = -1;
+			lastPrefillSeen = -1;
+			untrack(() => {
+				decodeLive = [];
+				prefillLive = [];
+			});
+		}
+		if (st === 'generating' && gen > lastGenSeen && gen > 0) {
+			lastGenSeen = gen;
+			const tps = m.live.decode_tps;
+			untrack(() => (decodeLive = [...decodeLive.slice(-119), tps]));
+		}
+		if (st === 'prefilling' && pdone > lastPrefillSeen && pdone > 0) {
+			lastPrefillSeen = pdone;
+			const tps = m.live.prefill_tps;
+			untrack(() => (prefillLive = [...prefillLive.slice(-119), tps]));
+		}
+	});
+	let decodeSeries = $derived(
+		generating && decodeLive.length ? [...(m.decode_hist ?? []), ...decodeLive] : (m.decode_hist ?? [])
+	);
+	let prefillSeries = $derived(
+		prefilling && prefillLive.length ? [...(m.prefill_hist ?? []), ...prefillLive] : (m.prefill_hist ?? [])
 	);
 	let badges = $derived([
 		['box', m.model],
@@ -63,13 +103,13 @@
 	<div class="pair">
 		<Throughput
 			kind="Decode"
-			history={m.decode_hist ?? []}
+			history={decodeSeries}
 			value={generating ? m.live.decode_tps : (m.last?.decode_tps ?? 0)}
 			peak={m.best?.decode_tps ?? 0}
 		/>
 		<Throughput
 			kind="Prefill"
-			history={m.prefill_hist ?? []}
+			history={prefillSeries}
 			value={prefilling ? m.live.prefill_tps : (m.last?.prefill_tps ?? 0)}
 			peak={m.best?.prefill_tps ?? 0}
 		/>
