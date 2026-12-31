@@ -286,6 +286,37 @@ static void test_handling_and_radix_helpers() {
     }
 }
 
+static void test_interrupted_chat() {
+    RadixCache cache;
+    std::vector<ChatMessage> prompt(1);
+    prompt[0].role = "user";
+    prompt[0].content = "Explain this document";
+    cache.kv_ids.assign(4095, 17);
+    cache.test_insert_checkpoint(cache.kv_ids, "turn");
+    cache.last_conv.eos = true;
+    cache.remember_prompt(prompt, "high", "[]", 42);
+    // The client gets only part of the generated output. No record_turn call.
+    cache.kv_ids.insert(cache.kv_ids.end(), {42, 201, 202, 203});
+    check(!cache.last_conv.eos, "disconnect does not mark partial output complete");
+    check(cache.test_turn_depth(prompt, "high", "[]") == 4095, "retry reuses all but final prompt token");
+    auto next = prompt;
+    next.resize(3);
+    next[1].role = "assistant";
+    next[1].content = "Partial reply";
+    next[2].role = "user";
+    next[2].content = "Continue";
+    check(cache.test_turn_depth(next, "high", "[]") == 4095, "follow-up after stop keeps prompt checkpoint");
+    check(!cache.test_turn_depth(next, "low", "[]") && !cache.test_turn_depth(next, "high", "[1]"),
+          "effort and tools must still match after stop");
+    next[0].content = "Different document";
+    check(!cache.test_turn_depth(next, "high", "[]"), "changed user message invalidates interrupted turn");
+    cache.opts.msg_continue = false;
+    check(!cache.test_turn_depth(prompt, "high", "[]"), "disabled message reuse respected");
+    cache.opts.msg_continue = true;
+    cache.on_kv_compacted(16);
+    check(!cache.test_turn_depth(prompt, "high", "[]"), "window compaction invalidates interrupted turn");
+}
+
 int main(int argc, char** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -311,6 +342,7 @@ int main(int argc, char** argv) {
     check(parse_yaml_config("tiering:\n  expfile: auto\ndflash2:\n  enabled: false\n  verify_k: 4\n", old, &err),
           "old installer defaults still load");
     check(!parse_yaml_config("dflash2:\n  enabled: true\n", old, &err), "active legacy drafter needs explicit migration");
+    test_interrupted_chat();
     test_yaml_config();
     test_handling_and_radix_helpers();
 

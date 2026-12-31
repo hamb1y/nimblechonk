@@ -630,7 +630,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
             }
             rt.radix.record_turn(*rt.eng, creq->msgs, creq->effort, creq->tools_json,
                                  parsed.content, parsed.reasoning, parsed.tool_calls,
-                                 result.hit_eos, result.pre_gen_pos, result.pre_gen_last_tok);
+                                 result.hit_eos);
             job.status = 200;
             if (creq->stream) {
                 job.body = fmt.format_finish_chunks(result.finish_reason, creq->include_usage,

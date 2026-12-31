@@ -1177,25 +1177,16 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
         if (last_conv.eos) last_miss_reason_ = std::move(miss_why);
     }
 
-    // Tier 1.25: Live Turn-Level Radix Rewind!
-    // Handles unknown-tool-name rewrites by harnesses (e.g. websearch->web), assistant edits,
-    // or multi-turn retries (including after max_tokens/stop) WITHOUT losing earlier [THINK] alignment!
-    if (opts.enabled && opts.msg_continue && !kv_ids.empty() && (int)kv_ids.size() == eng.pos() &&
-        !recent_convs_.empty()) {
-        for (size_t ri = recent_convs_.size(); ri-- > 0;) {
+    // A stopped stream can be retried with the same prompt or extended with
+    // whatever part of the assistant response the client actually received.
+    if ((int)kv_ids.size() == eng.pos()) {
+        size_t ri;
+        if (RadixNode* anchor = find_turn(msgs, effort, tools_json, ri)) {
             const SavedConv& sc = recent_convs_[ri];
-            if (sc.pre_gen_pos == 0 || sc.pre_gen_pos > kv_ids.size()) continue;
-            if (effort != sc.effort || tools_json != sc.tools_json) continue;
-            if (msgs.size() < sc.msgs.size()) continue;
-            if (!same_message_prefix(sc.msgs, msgs, sc.msgs.size())) continue;
-            RadixNode* anchor = trie_find_exact_state(kv_ids, sc.pre_gen_pos);
-            if (!anchor) continue;
-
             std::vector<int> tail;
-            if (sc.pre_gen_last_tok >= 0) tail.push_back(sc.pre_gen_last_tok);
+            tail.push_back(sc.pre_gen_last_tok);
             render_messages_tail(tok, msgs, sc.msgs.size(), tail);
             if (msgs.size() > sc.msgs.size() && !msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, tail);
-            if (tail.empty()) continue;
             if (anchor->depth + tail.size() >= max_ctx) {
                 trie_reconstruct_ids(anchor, ids);
                 ids.insert(ids.end(), tail.begin(), tail.end());
@@ -1290,13 +1281,54 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
     return ids;
 }
 
+void RadixCache::remember_prompt(const std::vector<ChatMessage>& msgs, const std::string& effort,
+                                 const std::string& tools_json, int last_token) {
+    last_conv.eos = false;
+    if (!opts.enabled || !opts.msg_continue || last_token < 0 || chat_has_images(msgs) ||
+        !trie_find_exact_state(kv_ids, kv_ids.size())) return;
+
+    while (!recent_convs_.empty() && recent_convs_.back().pre_gen_pos >= kv_ids.size())
+        recent_convs_.pop_back();
+    SavedConv& prompt = recent_convs_.emplace_back();
+    prompt.msgs = msgs;
+    prompt.effort = effort;
+    prompt.tools_json = tools_json;
+    prompt.pre_gen_pos = kv_ids.size();
+    prompt.pre_gen_last_tok = last_token;
+    constexpr size_t kMaxRecentConvs = 8;
+    if (recent_convs_.size() > kMaxRecentConvs) recent_convs_.erase(recent_convs_.begin());
+}
+
+RadixNode* RadixCache::find_turn(const std::vector<ChatMessage>& msgs, const std::string& effort,
+                                const std::string& tools_json, size_t& index) const {
+    if (!opts.enabled || !opts.msg_continue) return nullptr;
+    for (size_t i = recent_convs_.size(); i-- > 0;) {
+        const SavedConv& sc = recent_convs_[i];
+        if (effort != sc.effort || tools_json != sc.tools_json ||
+            !same_message_prefix(sc.msgs, msgs, sc.msgs.size())) continue;
+        if (auto* anchor = trie_find_exact_state(kv_ids, sc.pre_gen_pos)) {
+            index = i;
+            return anchor;
+        }
+    }
+    return nullptr;
+}
+
+size_t RadixCache::test_turn_depth(const std::vector<ChatMessage>& msgs, const std::string& effort,
+                                   const std::string& tools_json) const {
+    size_t i;
+    auto* anchor = find_turn(msgs, effort, tools_json, i);
+    return anchor ? anchor->depth : 0;
+}
+
 void RadixCache::record_turn(const Engine& eng, const std::vector<ChatMessage>& msgs,
                              const std::string& effort, const std::string& tools_json,
                              const std::string& content, const std::string& reasoning,
-                             const std::vector<ToolCall>& calls, bool hit_eos,
-                             size_t pre_gen_pos, int pre_gen_last_tok) {
+                             const std::vector<ToolCall>& calls, bool hit_eos) {
     if ((int)kv_ids.size() != eng.pos()) return;
 
+    last_conv.eos = false;
+    if (!hit_eos) return;
     SavedConv sc;
     sc.msgs = msgs;
     for (auto& m : sc.msgs)
@@ -1307,28 +1339,9 @@ void RadixCache::record_turn(const Engine& eng, const std::vector<ChatMessage>& 
     sc.content = content;
     sc.reasoning = reasoning;
     sc.calls = calls;
-    sc.pre_gen_pos = pre_gen_pos;
-    sc.pre_gen_last_tok = pre_gen_last_tok;
     sc.eos = hit_eos;
 
-    if (hit_eos) {
-        last_conv = sc;
-    } else {
-        last_conv.eos = false;
-    }
-
-    // Always record pre_gen_pos in recent_convs_ (even on max_tokens/stop) so the very next retry
-    // or continuation can hit radix-turn-rewind without losing earlier [THINK] alignment!
-    if (pre_gen_pos > 0 && !chat_has_images(msgs)) {
-        while (!recent_convs_.empty() && recent_convs_.back().pre_gen_pos >= pre_gen_pos) {
-            recent_convs_.pop_back();
-        }
-        recent_convs_.push_back(std::move(sc));
-        constexpr size_t kMaxRecentConvs = 8;
-        if (recent_convs_.size() > kMaxRecentConvs) {
-            recent_convs_.erase(recent_convs_.begin());
-        }
-    }
+    last_conv = std::move(sc);
 }
 
 std::vector<RadixCkptInfo> RadixCache::snapshot() const {

@@ -29,8 +29,6 @@ struct RunResult {
     int n_prompt = 0;
     int n_cached = 0;
     int n_gen = 0;
-    size_t pre_gen_pos = 0;
-    int pre_gen_last_tok = -1;
     double t_prefill = 0.0;
     double t_gen = 0.0;
     std::string finish_reason = "length";
@@ -107,7 +105,8 @@ struct Runtime {
                               const std::function<void(int, int)>& on_prefill_progress = {},
                               const std::function<bool()>& is_cancelled = {},
                               size_t sys_anchor = 0,
-                              const f32* const* embed_override = nullptr);
+                              const f32* const* embed_override = nullptr,
+                              const std::function<void(int)>& on_prompt_checkpoint = {});
 
     RunResult run_completion(const std::vector<int>& ids, const SamplerParams& sp, int max_new,
                              bool reuse_kv, const std::function<bool(int)>& on_token,

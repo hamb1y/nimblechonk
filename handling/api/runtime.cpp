@@ -607,7 +607,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                                    const std::function<void(int, int)>& on_prefill_progress,
                                    const std::function<bool()>& is_cancelled,
                                    size_t sys_anchor,
-                                   const f32* const* embed_override) {
+                                   const f32* const* embed_override,
+                                   const std::function<void(int)>& on_prompt_checkpoint) {
     RunResult res;
     res.n_prompt = (int)ids.size();
     res.n_cached = (int)common;
@@ -810,8 +811,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
         // rewinds (radix-turn-rewind) hit 99.999% cached without a 1-token off-by-one cold-reset!
         if (save_ckpt && !radix.kv_ids.empty()) {
             radix.save_checkpoint(*eng, "", /*force=*/true);
-            res.pre_gen_pos = radix.kv_ids.size();
-            res.pre_gen_last_tok = feed.back();
+            // The stream can disconnect before the HTTP handler records an answer.
+            if (on_prompt_checkpoint) on_prompt_checkpoint(feed.back());
         }
         const f32* ov_last = embed_override ? embed_override[common + feed.size() - 1] : nullptr;
         step_logits(feed.back(), ov_last);
@@ -1084,7 +1085,8 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         }
     }
     return run_with_prefix(ids, common, mode, sp, max_new, true, tele, on_token,
-                           on_prefill_progress, is_cancelled, sys_anchor);
+                           on_prefill_progress, is_cancelled, sys_anchor, nullptr,
+                           [&](int last_token) { radix.remember_prompt(msgs, effort, tools_json, last_token); });
 }
 
 } // namespace nc

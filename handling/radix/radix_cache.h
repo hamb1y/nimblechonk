@@ -117,15 +117,21 @@ public:
                                   const std::string& tools_json, size_t& common_out,
                                   std::string& mode_out);
 
+    // Register a text prompt at the checkpoint before its final token, independently
+    // of whether the caller ever receives or finalizes the generated answer.
+    void remember_prompt(const std::vector<ChatMessage>& msgs, const std::string& effort,
+                         const std::string& tools_json, int last_token);
     void record_turn(const Engine& eng, const std::vector<ChatMessage>& msgs,
                      const std::string& effort, const std::string& tools_json,
                      const std::string& content, const std::string& reasoning,
-                     const std::vector<ToolCall>& calls, bool hit_eos,
-                     size_t pre_gen_pos = 0, int pre_gen_last_tok = -1);
+                     const std::vector<ToolCall>& calls, bool hit_eos);
 
     // Pure-CPU trie inspection/insertion helpers (used by CPU unit tests without GPU Engine).
     void test_insert_checkpoint(const std::vector<int>& ids, const std::string& label, size_t dummy_floats = 4);
     size_t test_find_deepest_depth(const std::vector<int>& ids, size_t max_depth) const;
+
+    size_t test_turn_depth(const std::vector<ChatMessage>& msgs, const std::string& effort,
+                           const std::string& tools_json) const;
 
     std::vector<RadixCkptInfo> snapshot() const;
 
@@ -137,6 +143,8 @@ public:
     const std::string& last_miss_reason() const { return last_miss_reason_; }
 
 private:
+    RadixNode* find_turn(const std::vector<ChatMessage>& msgs, const std::string& effort,
+                         const std::string& tools_json, size_t& index) const;
     std::unique_ptr<RadixNode> root_;
     std::vector<SavedConv> recent_convs_; // rolling history of recent turns on active branch for 1-turn radix-turn-rewind
     std::string last_miss_reason_;

@@ -14,7 +14,7 @@ All notable changes to NimbleChonk are documented here.
 
 - Chat and tokenization share history normalization for Pi compaction [#4](https://github.com/hamb1y/nimblechonk/issues/4). Chat accepts images in tool results, nested effort and disabled thinking. SSE buffers names, skips unnamed tools and preserves UTF-8 across stop boundaries.
 - Generation failures before streaming return HTTP errors. Failures after the first event use an SSE error. The engine queue now handles disconnects and shutdown through shared request state.
-- Radix retries save the checkpoint before the last prompt token. Window compaction prunes incompatible checkpoints. Vision sessions stay out of disk spillover.
+- Text chat now associates the prompt with its checkpoint before streaming begins. After a disconnect, a matching retry replays the last prompt token. A follow-up also processes the partial reply and new messages supplied by the client. Window compaction prunes incompatible checkpoints. Vision sessions stay out of disk spillover.
 - Added CLI overrides for GDP, head quantization, host KV and MTP. Help exits successfully. These changes include selected contributions from [carteakey’s #11](https://github.com/hamb1y/nimblechonk/pull/11) and [#12](https://github.com/hamb1y/nimblechonk/pull/12).
 - Existing installer defaults for legacy expfile and disabled DFlash2 remain readable. Migrate explicit old-format paths to `tiering.expfile2` and disable DFlash2 before upgrading. The Windows updater requires a manual rebuild after closing the executable.
 

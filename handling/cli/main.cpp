@@ -288,7 +288,7 @@ static int cmd_run(const CliArgs& a, const NimbleConfig& cfg, const std::string&
 
         auto parsed = parser.result();
         rt.radix.record_turn(*rt.eng, msgs, effort, "", parsed.content, parsed.reasoning, parsed.tool_calls,
-                             r.hit_eos, r.pre_gen_pos, r.pre_gen_last_tok);
+                             r.hit_eos);
         ChatMessage am;
         am.role = "assistant";
         am.content = parsed.content;
