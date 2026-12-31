@@ -2,15 +2,15 @@
 
 All notable changes to NimbleChonk are documented here.
 
-## v1.4.0 (unreleased)
+## v1.4.0 (2027-01-01)
 
-### Hardware preview
+### Hardware support
 
 - Aligned GPU expert input rounding with the CPU top-digit path. Earlier builds could produce different greedy tokens as experts moved between RAM and VRAM. See [placement parity](docs/PERFORMANCE_VARIANCE.md) for the hardware check.
 
-- CUDA now selects a PTX target supported by the loaded NVRTC compiler and the device. Architecture-specific targets require an exact hardware match. Run `python tools/check_nvrtc.py --library /path/to/libnvrtc.so` to compile two representative kernels without a GPU.
-- [Linux HIP](docs/hip.md) supports building for wave32 gfx1030, gfx11 and gfx12. This adapts [Kris1225-hash’s RDNA 2 work in #8](https://github.com/hamb1y/nimblechonk/pull/8). The additional AMD families need hardware validation.
-- [Windows x64](docs/WINDOWS.md) uses native IOCP, CUDA DLL discovery, vcpkg and per-file CPU flags. The WDDM VRAM fallback and CPU utilization accounting draw on [bexem’s Windows work in #5](https://github.com/hamb1y/nimblechonk/pull/5). Windows builds and GPU inference are experimental.
+- CUDA now selects a PTX target supported by the loaded NVRTC compiler and the device. Architecture-specific targets require an exact hardware match. Run `python tools/check_nvrtc.py --library /path/to/libnvrtc.so` to compile two representative kernels without a GPU. Verified live on Blackwell RTX (`sm_120`, RTX 5070 Ti); Ampere/Ada/Hopper/Blackwell DC are NVRTC compile-checked (nine targets) with no maintainer live inference on those SKUs.
+- [Linux HIP](docs/hip.md) supports building for wave32 gfx1030, gfx11 and gfx12. This adapts [Kris1225-hash’s RDNA 2 work in #8](https://github.com/hamb1y/nimblechonk/pull/8). The additional AMD families need hardware validation; HIP is experimental and not maintainer-verified on hardware.
+- [Windows x64](docs/WINDOWS.md) uses native IOCP, CUDA DLL discovery, vcpkg and per-file CPU flags. The WDDM VRAM fallback and CPU utilization accounting draw on [bexem’s Windows work in #5](https://github.com/hamb1y/nimblechonk/pull/5). Windows builds and GPU inference are experimental and not maintainer-verified on Windows.
 
 ### Handling
 
@@ -20,9 +20,17 @@ All notable changes to NimbleChonk are documented here.
 - Added CLI overrides for GDP, head quantization, host KV and MTP. Help exits successfully. These changes include selected contributions from [carteakey’s #11](https://github.com/hamb1y/nimblechonk/pull/11) and [#12](https://github.com/hamb1y/nimblechonk/pull/12).
 - Existing installer defaults for legacy expfile and disabled DFlash2 remain readable. Migrate explicit old-format paths to `tiering.expfile2` and disable DFlash2 before upgrading. The Windows updater requires a manual rebuild after closing the executable.
 
+### Memory, benchmarks & live console
+
+- Linux expert RAM arena is now elastic: only staging memory and a small expert prefix are pinned, the rest stays pageable, and the arena shrinks/regrows between steps under memory pressure instead of being sized down to the `RLIMIT_MEMLOCK` amount. Available-memory queries also respect the process cgroup ceiling.
+- Removed the benchmark-only RAM/VRAM caps: `bench`/`sweep` now use the serving configuration (still run under a memory-limited, no-swap cgroup with pressure checks before each load).
+- Console telemetry is live: instantaneous (EMA) decode tok/s instead of a cumulative average, 100 ms SSE cadence while a request is active, and throughput charts plot live points during generation instead of only per-request history.
+
 ### Verification
 
 Run `ctest --test-dir build --output-on-failure` after building. Use `-LE network` on hosts that prohibit localhost sockets. Hardware-specific validation is separate from these CPU checks.
+
+Measured on RTX 5070 Ti (see README Benchmarks for conditions): greedy `bench` decode 78.0 tok/s cold → 164.8/168.1 tok/s warm with bit-identical output; a pi coding-agent run at medium effort (Svelte app built end-to-end) decoded at median 169.9 tok/s (1% low 81.8, 0.1% low 72.6); cold prefill of a 4,850-token prompt was 581 tok/s TTFT-bound on SSD-distinct experts.
 
 ## v1.2.5 (2026-12-30)
 

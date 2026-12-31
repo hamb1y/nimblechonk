@@ -1,14 +1,15 @@
 ![NimbleChonk](assets/logos/nimblechonk-logo.png)
 
-### v1.4 hardware preview
+### v1.4 hardware support
 
-Linux with NVIDIA CUDA remains the default build. The published benchmarks below cover the original hardware and workloads. The new targets still need end-to-end inference and token parity checks.
+Linux with NVIDIA CUDA remains the default build. Status below reflects maintainer verification for v1.4.0 — anything not marked verified has **not** had live inference checked by the maintainers.
 
-| Target | Build path |
-|---|---|
-| NVIDIA Ampere, Ada, Hopper, Blackwell | CUDA with runtime NVRTC target selection. Set `NC_NVRTC` to override compiler discovery. |
-| AMD RDNA 3 and 4, plus RX 6800 (`gfx1030`) | [Experimental Linux HIP build](docs/hip.md) with ROCm, HIPRTC and wave32 |
-| Windows x64 with NVIDIA | [Preliminary Windows build](docs/WINDOWS.md) with Visual Studio 2022, clang-cl, Ninja and vcpkg |
+| Target | Build path | Status |
+|---|---|---|
+| NVIDIA Blackwell RTX (`sm_120`) | CUDA with runtime NVRTC target selection; set `NC_NVRTC` to override compiler discovery | **Verified** — live inference and benchmarks on RTX 5070 Ti |
+| NVIDIA Ampere, Ada, Hopper, Blackwell DC | Same CUDA/NVRTC path | **Compile-checked only** — two representative kernels compiled for nine targets via NVRTC; no maintainer live inference on those SKUs |
+| AMD RX 6800 (`gfx1030`), RDNA 3/4 (`gfx11`/`gfx12`) | [Experimental Linux HIP build](docs/hip.md) with ROCm, HIPRTC and wave32 | **Experimental** — builds for the targets; not hardware-validated by the maintainers (no ROCm SDK on dev machines). Based on contributor RX 6800 testing (#8) |
+| Windows x64 with NVIDIA | [Preliminary Windows build](docs/WINDOWS.md) with Visual Studio 2022, clang-cl, Ninja and vcpkg | **Experimental** — not built or run on Windows by the maintainers. Based on contributor RTX 5080 testing (#5) |
 
 See the [GPU backend layout](docs/GPU_BACKENDS.md) and [v1.4 release notes](CHANGELOG.md) for configuration migration and verification.
 
@@ -28,8 +29,8 @@ curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh 
 
 Standard `mmap` offload engines thrash the Linux page cache, stall for 30–60+ seconds re-prefilling agentic coding sessions, and evict GPU experts whenever you attach an image. NimbleChonk fixes all of those:
 
-- **Native MXFP4 speed on 16 GB VRAM:** Up to **213.4 tok/s** warm decode (**177.6 tok/s** C++20 code, **161.4 tok/s** non-speculative B=1), **3,184 tok/s** BF16 Tensor Core prefill, and **512K context** (up to 1M via zero-VRAM host KV) with all 14,336 routed experts in full native MXFP4.
-- **Radix + NVMe caching built for coding agents:** **Improves cache hit rate performance from 94% to 99.98% using radix cache** — combining `msg-continue`, 1-turn rewind, multi-branch RAM checkpoints, and ~0.6 s `O_DIRECT` NVMe restores for 150K+ token sessions.
+- **Native MXFP4 speed on 16 GB VRAM:** Up to **213.4 tok/s** warm decode (**177.6 tok/s** C++20 code, **161.4 tok/s** non-speculative B=1), warm large-prompt prefill ingest up to **3,406 tok/s @ 109K tokens** (cold first-touch prefill is SSD-bound — ~580 tok/s at 5K tokens; see Benchmarks), and **512K context** (up to 1M via zero-VRAM host KV) with all 14,336 routed experts in full native MXFP4.
+- **Radix + NVMe caching built for coding agents:** Prefix reuse via the radix cache (`msg-continue`, 1-turn rewind, multi-branch RAM checkpoints, and ~0.6 s `O_DIRECT` NVMe restores for 150K+ token sessions) so multi-turn agent sessions don't re-prefill unchanged history.
   - *NVMe wear note:* Expert weights (`experts2.ncx`) are **read-only** (`O_DIRECT` reads, zero flash wear). Default KV cache lives in VRAM (progressive FP8); optional `kv_host_kv` maps FP8 KV into **pinned host RAM** over PCIe (zero NVMe writes). Only optional Radix session checkpoints write to disk (`--disk-spillover off` disables them).
 - **Zero-VRAM CPU vision:** Runs the 1.67B Pixtral ViT completely on CPU via **AVX-512 BF16** (with AVX2 fallback) — **0 MiB GPU VRAM**, zero expert eviction.
 - **Desktop-safe guardrails:** Hard + Soft CPU, RAM, and NVML VRAM limits keep your desktop responsive under load.
@@ -51,6 +52,15 @@ Run `nimblechonk serve` and open `http://127.0.0.1:4001/` for the built-in Svelt
 
 Hardware: **RTX 5070 Ti 16 GB** (`sm_120`), **Ryzen 9 9900X** (Zen 5 AVX-512), **30 GiB DDR5**, NVMe SSD, Arch Linux — **Mistral 5 Nano 95B-A7B Heretic** (native MXFP4 `CR53`).
 
+**Measured on v1.4.0** (greedy/temp=0 unless noted, draft head + MTP on, serving config, automatic RAM/VRAM):
+
+| Workload | Decode | Prefill |
+|---|---|---|
+| `bench`, Svelte prompt (45 tok) × 512 gen, 3 passes | 78.0 tok/s cold → **164.8 / 168.1 tok/s warm** (bit-identical greedy output all passes) | n/a — prompt below ingest threshold |
+| pi coding-agent run, medium effort (Svelte app built end-to-end, 8 requests, 11,467 gen tokens) | median **169.9**, mean **168.8**, 1% low **81.8**, 0.1% low **72.6 tok/s** (50-token windows); per-request engine decode 62–198 tok/s | Cold 4,850-token prompt: **581 tok/s** TTFT-bound (SSD-distinct experts); later requests ~85–99% radix-cached |
+
+Reference numbers from earlier releases (same hardware class, pre-v1.4 kernel parity fix) for context:
+
 | Configuration / Workload | Precision | Decode | Prefill / Context | Residency |
 |---|---|---:|---:|---|
 | **Default — Peak / Math** | Native MXFP4 + RHT4 GDP + exact BF16 head | **213.4 tok/s** | **3,184 tok/s** @ 33K / **512K ctx** | 3,090 VRAM + 7,468 RAM |
@@ -58,7 +68,7 @@ Hardware: **RTX 5070 Ti 16 GB** (`sm_120`), **Ryzen 9 9900X** (Zen 5 AVX-512), *
 | **Plain B=1 (no spec)** | Native MXFP4 + MXFP8 GDP + exact BF16 head | **161.4 tok/s** | `0.00` SSD misses/tok | 79.0% VRAM hit rate |
 | **12 GB GPU Preset (`+ head_q6`)** | Native MXFP4 + RHT4 GDP + 6-bit head | **142.5 tok/s** | **512K ctx** | **+505 VRAM expert slots** |
 
-**Non-AVX-512 CPU:** RTX 5070 Ti 16 GB + **Core i7-14700** (AVX-VNNI) + 64 GB DDR5 — **183 tok/s** warm decode, **3,406 tok/s** prefill @ 109K (plain AVX2 within ~2%). Full numbers & reproduction commands: **[BENCHMARKS.md](BENCHMARKS.md)**.
+**Non-AVX-512 CPU:** RTX 5070 Ti 16 GB + **Core i7-14700** (AVX-VNNI) + 64 GB DDR5 — **183 tok/s** warm decode, **3,406 tok/s** warm prefill @ 109K tokens (prefill scales with prompt length: 265 tok/s @ 717 tokens → 3,406 tok/s @ 109K; plain AVX2 within ~2%). Full numbers & reproduction commands: **[BENCHMARKS.md](BENCHMARKS.md)**.
 
 > **Quantization note:** On a short 256-position check, the default config achieved **100.00% (`256/256`) Top-1 match** and **`0.00034` median KLD** vs BF16 while freeing ~850 MiB VRAM. All 14,336 routed experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`). A [community full-vocabulary comparison](https://github.com/hamb1y/nimblechonk/issues/10) over 4,088 positions reported 95.377% Top-1 agreement and 0.012339 mean KLD with NVFP4 GDP, versus 96.526% and 0.007746 with MXFP8 GDP. The reference model and sample differ from the short check.
 
