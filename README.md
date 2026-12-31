@@ -1,7 +1,5 @@
 ![NimbleChonk](assets/logos/nimblechonk-logo.png)
 
-> ### I will not be developing nimblechonk further due to New Years and Christmas thankyou! please do not fork or send in PRs as a major refactor is on the way. (I ran out of Gemini, if anyone would be so kind to give me access to their sub or give me credits I can continue development.) 
-
 ### v1.4 hardware support
 
 Linux with NVIDIA CUDA remains the default build. Status below reflects maintainer verification for v1.4.0 — anything not marked verified has **not** had live inference checked by the maintainers.
@@ -15,15 +13,13 @@ Linux with NVIDIA CUDA remains the default build. Status below reflects maintain
 
 See the [GPU backend layout](docs/GPU_BACKENDS.md) and [v1.4 release notes](CHANGELOG.md) for configuration migration and verification.
 
-Planned, not in v1.4: Intel Core Ultra integrated GPUs, Intel Arc integrated graphics and Arc B-series (Battlemage) discrete GPUs.
-
 ### One-Line Install (Linux)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hamb1y/nimblechonk/main/install.sh | bash
 ```
 
-*(Clones/updates `~/nimblechonk`, builds with Ninja, links `~/.local/bin/nimblechonk`, interactively downloads your model bundle, and writes `~/.config/nimblechonk/config.yaml`.)*
+*(Downloads the prebuilt Linux x86_64 release binary from GitHub Releases — no compiler required — links `~/.local/bin/nimblechonk`, interactively downloads your model bundle, and writes `~/.config/nimblechonk/config.yaml`. Use `--from-source` to build from a checkout instead. Windows x64 users can grab the release `.zip` from the [Releases page](https://github.com/hamb1y/nimblechonk/releases).)*
 
 ---
 
@@ -81,10 +77,12 @@ Reference numbers from earlier releases (same hardware class, pre-v1.4 kernel pa
 ## Install & Usage
 
 ### Prerequisites
-x86-64-v3 CPU (AVX2; AVX-VNNI & AVX-512 auto-detected, override via `NC_CPU_KERNEL=auto|avx512|avxvnni|avx2`), `g++` 11+, `cmake`, `ninja`, `python3`, `git`, `liburing`, `libpng`, `libjpeg`, `libwebp`, and the NVIDIA driver (`libcuda.so.1`):
-- **Arch:** `sudo pacman -S base-devel cmake ninja git liburing libpng libjpeg-turbo libwebp`
-- **Ubuntu/Debian:** `sudo apt install build-essential cmake ninja-build git liburing-dev libpng-dev libjpeg-dev libwebp-dev`
-- **Fedora:** `sudo dnf install gcc-c++ cmake ninja-build git liburing-devel libpng-devel libjpeg-turbo-devel libwebp-devel`
+x86-64-v3 CPU (AVX2; AVX-VNNI & AVX-512 auto-detected, override via `NC_CPU_KERNEL=auto|avx512|avxvnni|avx2`), `python3`, the runtime libraries `liburing`, `libpng`, `libjpeg`, `libwebp`, and the NVIDIA driver (`libcuda.so.1`):
+- **Arch:** `sudo pacman -S liburing libpng libjpeg-turbo libwebp`
+- **Ubuntu/Debian:** `sudo apt install liburing2 libpng16-16 libjpeg-turbo8 libwebp7`
+- **Fedora:** `sudo dnf install liburing libpng libjpeg-turbo libwebp`
+
+Building from source (`install.sh --from-source`) additionally needs `g++` 11+, `cmake`, `ninja`, `git`, and the development headers (`base-devel cmake ninja git liburing-dev libpng-dev libjpeg-dev libwebp-dev` or your distro's equivalents).
 
 ### Commands
 ```bash
