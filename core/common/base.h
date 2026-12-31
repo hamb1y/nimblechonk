@@ -55,8 +55,8 @@ struct SoftErrors {
     _Exit(1);
 #endif
 }
-#define NC_CHECK(cond, ...) \
-    do { if (!(cond)) ::nc::die("%s:%d: check failed: %s — " __VA_ARGS__, __FILE__, __LINE__, #cond); } while (0)
+#define NC_CHECK(cond, fmt, ...) \
+    do { if (!(cond)) ::nc::die("%s:%d: check failed: %s — " fmt, __FILE__, __LINE__, #cond __VA_OPT__(,) __VA_ARGS__); } while (0)
 #define NC_ASSERT(cond) \
     do { if (!(cond)) ::nc::die("%s:%d: assertion failed: %s", __FILE__, __LINE__, #cond); } while (0)
 

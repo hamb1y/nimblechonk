@@ -114,9 +114,105 @@ static void run(bool fp8) {
     attnb_release_scratch();
 }
 
+static void progressive_cache(int max_ctx) {
+    constexpr AttDims d{4096, 16, 256, 4, 128, 2048, 1e-6f};
+    constexpr int split = 27182, prompt = 53106;
+    const auto baseline = device_bytes();
+    AttOpts opts;
+    opts.grow = opts.fp8 = opts.fp8_query = true;
+    AttCore* core = attn_create(d, std::vector<float>(d.dim, 1), std::vector<float>(d.dim),
+                                std::vector<float>(d.idx_dim, 1), std::vector<float>(d.idx_dim), max_ctx, opts);
+    NC_ASSERT(attn_progressive(core));
+    const auto layout = attn_cache_layout(core);
+    NC_ASSERT(layout.n_arrays == 2 && layout.stride[0] == 516 && layout.stride[1] == 132);
+    const auto fixed = device_bytes() - attn_bytes_committed(core);
+    auto check_size = [&](int len, size_t bytes) {
+        const int cap = attn_capacity(core);
+        NC_ASSERT(attn_len(core) == len && len <= cap && cap <= max_ctx);
+        NC_ASSERT(attn_reserve_bytes(core, cap) == 0);
+        if (cap < max_ctx) NC_ASSERT(attn_reserve_bytes(core, cap + 1) > 0);
+        NC_ASSERT(bytes >= cap * layout.bytes_per_token);
+        NC_ASSERT(attn_bytes_committed(core) == bytes && device_bytes() == fixed + bytes);
+    };
+    auto grow = [&](int len) {
+        const int pos = attn_len(core);
+        const size_t bytes = attn_bytes_committed(core) + attn_reserve_bytes(core, len);
+        attn_begin_append(core, pos, len - pos);
+        check_size(len, bytes);
+    };
+
+    // Exercise the actual append reservations, but touch only marked rows of each array.
+    auto mark = [&](int row, u8 tag) {
+        for (int a = 0; a < layout.n_arrays; ++a)
+            fill8(attn_array_ptr(core, a) + row * layout.stride[a], tag + a, layout.stride[a]);
+    };
+    std::vector<u8> data(layout.bytes_per_token);
+    auto check = [&](int row, u8 tag) {
+        void* dst[] = {data.data(), data.data() + layout.stride[0]};
+        attn_export(core, row, 1, dst);
+        for (size_t i = 0; i < data.size(); ++i) {
+            const int expected = tag + (i >= layout.stride[0]);
+            NC_CHECK(data[i] == expected, "max_ctx=%d row %d cache byte %zu: got %d, expected %d",
+                     max_ctx, row, i, data[i], expected);
+        }
+    };
+
+    grow(split);
+    const size_t split_bytes = attn_bytes_committed(core);
+    const int edge = attn_capacity(core); // first row that needs more device memory
+    NC_ASSERT(split < edge && edge < prompt - 1);
+    mark(0, 10);
+    mark(split - 1, 20);
+    grow(prompt);
+    const size_t prompt_bytes = attn_bytes_committed(core);
+    NC_ASSERT(prompt_bytes > split_bytes);
+    mark(split, 30);
+    mark(edge, 40);
+    mark(prompt - 1, 50);
+    check(0, 10);
+    check(split - 1, 20);
+    check(split, 30);
+    check(edge, 40);
+    check(prompt - 1, 50);
+
+    // Fresh tags make stale data from a previous allocation visible on every regrowth.
+    constexpr int cycles = 16;
+    for (int cycle = 0; cycle < cycles; ++cycle) {
+        attn_truncate(core, split);
+        attn_trim(core, split);
+        check_size(split, split_bytes);
+        NC_ASSERT(attn_capacity(core) == edge);
+        check(0, 10);
+        check(split - 1, 20);
+        grow(prompt);
+        NC_ASSERT(attn_bytes_committed(core) == prompt_bytes);
+        const u8 tag = 60 + 4 * cycle;
+        mark(edge, tag);
+        mark(prompt - 1, tag + 2);
+        check(0, 10);
+        check(split - 1, 20);
+        check(edge, tag);
+        check(prompt - 1, tag + 2);
+    }
+
+    // One layer at 1M rows needs 648 MiB of cache; read back only one row at a time.
+    grow(max_ctx);
+    mark(max_ctx - 1, 200);
+    check(max_ctx - 1, 200);
+    check(0, 10);
+    check(split - 1, 20);
+    check(edge, 60 + 4 * (cycles - 1));
+    check(prompt - 1, 62 + 4 * (cycles - 1));
+    attn_destroy(core);
+    NC_ASSERT(device_bytes() == baseline);
+    printf("[PASS] progressive FP8 cache: max_ctx=%d, split growth, trim and regrowth\n", max_ctx);
+}
+
 int main() {
     gpu::init();
     run(false);
     run(true);
+    progressive_cache(1048576);
+    progressive_cache(57013); // last KV row lies in a partial final chunk
     return 0;
 }

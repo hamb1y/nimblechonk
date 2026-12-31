@@ -31,8 +31,8 @@
 // attn_append quantises (one more launch in the dense regime: 3), every reader decodes on the fly to exactly the fp32
 // value code * scale, so the attention, the scores and a token attending to itself all see the dequantised values.
 //
-// Progressive reservation (AttOpts::grow): each cache array is one reserved device address range, backed chunk by
-// chunk through gpu::vmm_commit as the context grows; the kernels see ordinary contiguous arrays.
+// Progressive reservation (AttOpts::grow): CUDA backs a reserved address range chunk by chunk. HIP grows an
+// ordinary device allocation and copies the live prefix: ROCm can lose writes after unmapping and remapping a VA.
 //
 // All sizes are compile-time defines of the NVRTC module (cached per shape); nothing is specialised to Nano.
 #include "attn.h"
@@ -884,7 +884,7 @@ struct AttShared {
     std::vector<std::string> defs;   // the -D list of the module (attn_kernel_defines)
 };
 
-// one cache array: a plain allocation, or a reserved address range committed chunk by chunk
+// One contiguous array, optionally grown on demand.
 struct CacheArr {
     const char* name = "";
     dptr p = 0;
@@ -892,10 +892,13 @@ struct CacheArr {
     bool host_mapped = false;
     size_t stride = 0;          // bytes per token
     size_t total = 0;           // bytes of max_ctx tokens
-    size_t reserved = 0;        // bytes of the address range (0: plain allocation of `total` bytes)
+    size_t chunk = 0;           // minimum growth step
     size_t committed = 0;       // bytes backed by memory
+#ifndef NC_HIP
+    size_t reserved = 0;        // bytes of the CUDA address range (0: plain allocation)
     struct Chunk { size_t off, bytes; u64 handle; };
     std::vector<Chunk> chunks;
+#endif
 };
 
 struct AttCore {
@@ -905,13 +908,20 @@ struct AttCore {
     int len = 0;
     int big_from = 0;           // contexts >= this use the multi-block selection
     bool progressive = false;
-    size_t chunk = 0;           // growth step in bytes
     AttShared* sh = nullptr;
     CacheArr arr[3];
     int narr = 0;
-    dptr K = 0, V = 0, IK = 0, qnw = 0, qnb = 0, knw = 0, knb = 0;   // FP8: K == V == the KV rows, IK == the IK rows
-    const AttCore* lent = nullptr;   // attn_lend: the core whose cache memory K / V / IK point to
+    dptr qnw = 0, qnb = 0, knw = 0, knb = 0;
+    const AttCore* lent = nullptr;
 };
+
+// Resolve after growth, including partial reservations and changes to a lender's backing storage.
+struct CachePtrs { dptr K, V, IK; };
+static CachePtrs cache_ptrs(const AttCore* a) {
+    const CacheArr* r = (a->lent ? a->lent : a)->arr;
+    if (a->o.fp8) return {r[0].p, r[0].p, r[1].p};
+    return {r[0].p, r[1].p, r[2].p};
+}
 
 static bool (*g_hook)(size_t, void*) = nullptr;
 static void* g_hook_user = nullptr;
@@ -928,15 +938,16 @@ static size_t free_now() { return g_free_fn ? g_free_fn(g_free_user) : vram_free
 static size_t free_tight() { return g_free_fn ? g_free_fn(g_free_user) : vram_phys_on() ? vram_phys_free() : mem_free(); }
 static constexpr size_t kTight = (size_t)128 << 20;
 
-// Commits `bytes` at address p of a reservation. The allocation hook is called (repeatedly while it returns true)
-// as long as the growth does not fit in the free VRAM. When it can free nothing, the step (a few MB) goes into the headroom
-// as long as 128 MB stay free. 0 = no memory: *err says why (err null: the process ends with that message).
-static u64 commit_checked(dptr p, size_t bytes, const char* what, int rows_now, int rows_wanted, std::string* err) {
+// The hook must make room for the actual allocation (on HIP the old buffer is still live), plus headroom.
+// If it can free nothing, the step can use headroom as long as 128 MB stay free.
+// 0 = no memory: *err says why (err null: the process ends with that message).
+template <class Allocate>
+static u64 commit_checked(size_t bytes, const char* what, int rows_now, int rows_wanted, std::string* err, Allocate allocate) {
     const size_t want = bytes + g_headroom;
     auto fail = [&](const std::string& why) {
         const size_t fr = free_tight();
         if (g_headroom > kTight && fr >= bytes + kTight)
-            if (const u64 h = vmm_commit(p, bytes)) {
+            if (const u64 h = allocate()) {
                 static bool said = false;
                 if (!said) fprintf(stderr, "warning: other programs use the VRAM and no expert is left to move out: the context grows into the reserve (%.0f MB of VRAM free)\n", fr / 1048576.0);
                 said = true;
@@ -950,7 +961,7 @@ static u64 commit_checked(dptr p, size_t bytes, const char* what, int rows_now, 
         const size_t fr = free_now();
         bool refused = false;
         if (fr >= want) {
-            const u64 h = vmm_commit(p, bytes);
+            const u64 h = allocate();
             if (h) return h;
             refused = true;                          // the driver had no memory although it reported enough
         }
@@ -962,6 +973,39 @@ static u64 commit_checked(dptr p, size_t bytes, const char* what, int rows_now, 
         if (!g_hook(want, g_hook_user)) return fail(why + "; the allocation hook could not free memory");
     }
 }
+
+// The same geometric boundaries drive reserve estimates, growth and trim. HIP can cross any number of
+// boundaries with one allocation and one copy; CUDA needs an individually releasable mapping per step.
+static size_t arr_next_size(const CacheArr& r, size_t committed) {
+#ifdef NC_HIP
+    const size_t limit = r.total, gran = 1;
+#else
+    const size_t limit = r.reserved, gran = vmm_granularity();
+#endif
+    NC_ASSERT(committed < limit);
+    return committed + std::min(std::max(r.chunk, committed / 8 / gran * gran), limit - committed);
+}
+
+static size_t arr_target(const CacheArr& r, size_t committed, size_t need) {
+    while (committed < need) committed = arr_next_size(r, committed);
+    return committed;
+}
+
+#ifdef NC_HIP
+static void arr_replace(CacheArr& r, dptr p, size_t bytes, int len) {
+    if (r.p) {
+        sync();   // the last writer can be on a different stream
+        if (len) {
+            copy(p, r.p, (size_t)len * r.stride);
+            stream_sync(current_stream());
+        }
+        release(r.p);
+        graphs_clear();
+    }
+    r.p = p;
+    r.committed = bytes;
+}
+#endif
 
 // false: no memory, *err says why (never with err null: commit_checked ends the process)
 static bool arr_grow(AttCore* a, CacheArr& r, int rows, std::string* err = nullptr) {
@@ -980,40 +1024,34 @@ static bool arr_grow(AttCore* a, CacheArr& r, int rows, std::string* err = nullp
         r.host_p = nh;
         r.p = np;
         r.committed = nb;
-        if (a->o.fp8 && &r == &a->arr[0]) { a->K = a->V = r.p; }
         graphs_clear();
         return true;
     }
-    const size_t gran = vmm_granularity();
+#ifdef NC_HIP
+    const size_t bytes = arr_target(r, r.committed, need);
+    const dptr p = commit_checked(bytes, r.name, a->len, rows, err, [=] { return try_alloc(bytes); });
+    if (!p) return false;
+    arr_replace(r, p, bytes, a->len);
+#else
     while (r.committed < need) {
-        // growth step: the chunk size, or 1/8 of what is committed once that is larger (keeps the number of mappings
-        // logarithmic for very long contexts and the unused tail below max(chunk, 12.5 %))
-        size_t step = a->chunk;
-        const size_t geo = r.committed / 8 / gran * gran;
-        if (geo > step) step = geo;
-        if (step > r.reserved - r.committed) step = r.reserved - r.committed;
-        NC_ASSERT(step > 0);
-        const u64 h = commit_checked(r.p + r.committed, step, r.name, a->len, rows, err);
+        const size_t step = arr_next_size(r, r.committed) - r.committed;
+        const u64 h = commit_checked(step, r.name, a->len, rows, err, [&] { return vmm_commit(r.p + r.committed, step); });
         if (!h) return false;
         r.chunks.push_back({r.committed, step, h});
         r.committed += step;
     }
+#endif
     return true;
 }
 
 // what arr_grow(r, rows) would commit (same steps)
-static size_t arr_grow_bytes(const AttCore* a, const CacheArr& r, int rows) {
+static size_t arr_grow_bytes(const CacheArr& r, int rows) {
     if (r.host_mapped) return 0; // pinned host RAM, 0 GPU VRAM
-    const size_t need = (size_t)rows * r.stride, gran = vmm_granularity();
-    size_t c = r.committed;
-    while (c < need) {
-        const size_t step = std::min(std::max(a->chunk, c / 8 / gran * gran), r.reserved - c);
-        NC_ASSERT(step > 0);
-        c += step;
-    }
-    return c - r.committed;
+    const size_t need = (size_t)rows * r.stride;
+    return arr_target(r, r.committed, need) - r.committed;
 }
 
+#ifndef NC_HIP
 static void arr_release_from(CacheArr& r, size_t keep_chunks) {
     while (r.chunks.size() > keep_chunks) {
         const CacheArr::Chunk c = r.chunks.back();
@@ -1021,6 +1059,20 @@ static void arr_release_from(CacheArr& r, size_t keep_chunks) {
         r.committed -= c.bytes;
         r.chunks.pop_back();
     }
+}
+#endif
+
+// After parking, len is still the number of saved rows, but the next reserve must not copy them from here.
+static void arr_release(CacheArr& r) {
+#ifndef NC_HIP
+    if (r.reserved) { arr_release_from(r, 0); return; }
+#endif
+    if (r.host_mapped) {
+        if (r.host_p) free_pinned(r.host_p);
+        r.host_p = nullptr;
+    } else release(r.p);
+    r.p = 0;
+    r.committed = 0;
 }
 
 static std::map<std::string, AttShared*>& shared_map() {
@@ -1130,11 +1182,13 @@ AttCore* attn_create(const AttDims& d, const std::vector<f32>& qn_w, const std::
         a->arr[2].name = "indexer-key";
         a->arr[2].stride = (size_t)d.idx_dim * 4;
     }
+#ifdef NC_HIP
+    a->progressive = o.grow;
+#else
     a->progressive = o.grow && vmm_available();
-    if (a->progressive) {
-        const size_t gran = vmm_granularity();
-        a->chunk = ((o.chunk_bytes ? o.chunk_bytes : CHUNK_DEFAULT) + gran - 1) / gran * gran;
-    }
+    const size_t gran = a->progressive ? vmm_granularity() : 0;
+#endif
+    const size_t chunk = o.chunk_bytes ? o.chunk_bytes : CHUNK_DEFAULT;
     for (int x = 0; x < a->narr; x++) {
         CacheArr& r = a->arr[x];
         r.total = (size_t)max_ctx * r.stride;
@@ -1147,17 +1201,18 @@ AttCore* attn_create(const AttDims& d, const std::vector<f32>& qn_w, const std::
             continue;
         }
         if (a->progressive) {
-            const size_t gran = vmm_granularity();
+            r.chunk = std::min(chunk, r.total);
+#ifndef NC_HIP
+            r.chunk = (r.chunk + gran - 1) / gran * gran;
             r.reserved = (r.total + gran - 1) / gran * gran;
             r.p = vmm_reserve(r.reserved);
+#endif
             arr_grow(a, r, 1);                       // the first chunk
         } else {
             r.p = alloc(r.total);                    // allocated in full (today's behaviour; also when VMM is unavailable)
             r.committed = r.total;
         }
     }
-    if (o.fp8) { a->K = a->V = a->arr[0].p; a->IK = a->arr[1].p; }
-    else { a->K = a->arr[0].p; a->V = a->arr[1].p; a->IK = a->arr[2].p; }
     a->qnw = upload_new(qn_w);
     a->qnb = upload_new(qn_b);
     a->knw = upload_new(kn_w);
@@ -1170,9 +1225,10 @@ void attn_destroy(AttCore* a) {
     sync();
     for (int x = 0; x < a->narr; x++) {
         CacheArr& r = a->arr[x];
-        if (r.host_mapped) { if (r.host_p) free_pinned(r.host_p); r.host_p = nullptr; r.p = 0; }
-        else if (r.reserved) { arr_release_from(r, 0); vmm_unreserve(r.p, r.reserved); }
-        else release(r.p);
+        arr_release(r);
+#ifndef NC_HIP
+        if (r.reserved) vmm_unreserve(r.p, r.reserved);
+#endif
     }
     release(a->qnw); release(a->qnb); release(a->knw); release(a->knb);
     if (--a->sh->refs == 0) {
@@ -1220,29 +1276,38 @@ void attn_trim(AttCore* a, int tokens) {
     for (int x = 0; x < a->narr; x++) {
         CacheArr& r = a->arr[x];
         if (r.host_mapped) {
-            // Reclaim pinned host K/V RAM when resetting context (tokens == 0) after a long 100K+ session!
-            const size_t min_bytes = (((size_t)4096 * r.stride) + 65535u) & ~(size_t)65535u;
-            if (tokens == 0 && r.host_p && r.committed > min_bytes * 2) {
+            if (tokens == 0 && r.committed > (size_t)8192 * r.stride) {
                 if (!synced) { sync(); synced = true; }
-                dptr np = 0;
-                void* nh = alloc_mapped(min_bytes, &np);
-                free_pinned(r.host_p);
-                r.host_p = nh;
-                r.p = np;
-                r.committed = min_bytes;
-                if (a->o.fp8 && x == 0) { a->K = a->V = r.p; }
-                else if (!a->o.fp8 && x == 0) { a->K = r.p; }
-                else if (!a->o.fp8 && x == 1) { a->V = r.p; }
+                arr_release(r);
+                r.committed = (((size_t)std::min(a->max_ctx, 4096) * r.stride) + 65535u) & ~(size_t)65535u;
+                r.host_p = alloc_mapped(r.committed, &r.p);
                 graphs_clear();
             }
             continue;
         }
+#ifdef NC_HIP
+        const size_t need = (size_t)std::max(tokens, 1) * r.stride;
+        if (need >= r.committed) continue;
+        const size_t keep = arr_target(r, 0, need);
+        if (keep == r.committed) continue;
+        if (!tokens) {
+            // No live rows: return the large buffer before asking for the first chunk.
+            if (!synced) { sync(); synced = true; }
+            arr_release(r);
+            graphs_clear();
+            if ((r.p = try_alloc(keep))) r.committed = keep;
+        } else if (const dptr p = try_alloc(keep)) {
+            // Trim is also the rollback path after OOM. Never discard a live prefix if shrinking fails.
+            arr_replace(r, p, keep, a->len);
+        }
+#else
         size_t keep = r.chunks.size();
         while (keep > 1 && r.chunks[keep - 1].off >= (size_t)tokens * r.stride) keep--;
         if (keep == r.chunks.size()) continue;
         if (!synced) sync();
         synced = true;
         arr_release_from(r, keep);
+#endif
     }
 }
 
@@ -1259,16 +1324,16 @@ static int att_split(const AttCore* a, int L) {
 }
 
 // the partial attentions of rows that all lie in the cache (FP8 caches, sparse steps)
-static void part_cached(AttCore* a, dptr qkv, dptr ikw, dptr sel, int nblk, int B, int pos0, int J) {
+static void part_cached(AttCore* a, CachePtrs& cache, dptr qkv, dptr ikw, dptr sel, int nblk, int B, int pos0, int J) {
     AttShared* s = a->sh;
     if (s->wide) {
-        void* args[] = {&qkv, &a->K, &sel, &s->dpart, &pos0, &J};
+        void* args[] = {&qkv, &cache.K, &sel, &s->dpart, &pos0, &J};
         launch(s->wide, (u32)nblk, (u32)B, 1, 1024, 1, 1, 0, args);
         return;
     }
     int pos_cache = INT_MAX;
     f32 eps = a->d.idx_eps;
-    void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0, &pos_cache, &J, &nblk, &eps};
+    void* args[] = {&qkv, &ikw, &cache.K, &cache.V, &cache.IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0, &pos_cache, &J, &nblk, &eps};
     launch(s->part, (u32)nblk, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
 }
 
@@ -1292,6 +1357,7 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
     }
     const int Llast = pos0 + B;                         // context length of the last row of the batch
     if (a->progressive) for (int x = 0; x < a->narr; x++) arr_grow(a, a->arr[x], Llast);   // before anything is queued
+    CachePtrs cache = cache_ptrs(a);
     const bool sparse = Llast > d.idx_topk;
     const int nmax = sparse ? d.idx_topk : Llast;       // most rows attended by a row of this batch
     int J = att_split(a, Llast);
@@ -1302,11 +1368,11 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
     if (!sparse) {
         dptr sel = 0;
         if (a->o.fp8) {                                 // FP8: quantise first, then every row is read from the cache
-            launch1(s->append, (u32)B, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, nohist, pos0, eps);
-            part_cached(a, qkv, ikw, 0, nblk, B, pos0, J);
+            launch1(s->append, (u32)B, (u32)ATT_THREADS, qkv, ikw, cache.K, cache.V, cache.IK, a->knw, a->knb, nohist, pos0, eps);
+            part_cached(a, cache, qkv, ikw, 0, nblk, B, pos0, J);
         } else {                                        // the extra block of each row appends it
             int pos_cache = pos0;
-            void* args[] = {&qkv, &ikw, &a->K, &a->V, &a->IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0, &pos_cache, &J, (void*)&nblk, &eps};
+            void* args[] = {&qkv, &ikw, &cache.K, &cache.V, &cache.IK, &a->knw, &a->knb, &sel, &s->dpart, &pos0, &pos_cache, &J, (void*)&nblk, &eps};
             launch(s->part, (u32)nblk + 1, (u32)B, 1, ATT_THREADS, 1, 1, 0, args);
         }
         int use_topk = 0;
@@ -1316,13 +1382,13 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
         if (!iq) die("attn_step: context %d > idx_topk=%d needs the indexer queries (iq == 0)", Llast, d.idx_topk);
         const bool big = Llast >= a->big_from;
         dptr hist = big ? s->dhist : 0;
-        launch1(s->append, (u32)B, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, hist, pos0, eps);
+        launch1(s->append, (u32)B, (u32)ATT_THREADS, qkv, ikw, cache.K, cache.V, cache.IK, a->knw, a->knb, hist, pos0, eps);
         int SJ = ((Llast + SCORE_BLOCKS - 1) / SCORE_BLOCKS + 7) / 8 * 8;     // candidates per scoring block: about 256 blocks per row
         if (SJ < 8) SJ = 8;
         const u32 nsb = (u32)((Llast + SJ - 1) / SJ);
         NC_ASSERT(nsb <= (u32)SBMAX);
         int maxctx = a->max_ctx;
-        void* sargs[] = {&iq, &ikw, &a->IK, &s->dscore, &hist, &pos0, &maxctx, &SJ};
+        void* sargs[] = {&iq, &ikw, &cache.IK, &s->dscore, &hist, &pos0, &maxctx, &SJ};
         launch(s->score, nsb, (u32)B, 1, ATT_THREADS, 1, 1, 0, sargs);
         if (!big) {
             launch1(s->select, (u32)B, (u32)SEL_THREADS, s->dscore, s->dsel, pos0, maxctx);
@@ -1336,7 +1402,7 @@ void attn_step(AttCore* a, dptr qkv, dptr ikw, dptr iq, dptr o, int B, int pos0)
             void* wargs[] = {&s->dscore, &s->dst, &s->dcnt, &s->dsel, &pos0, &maxctx, &SJ};
             launch(s->sel_write, nsb, (u32)B, 1, ATT_THREADS, 1, 1, 0, wargs);
         }
-        part_cached(a, qkv, ikw, s->dsel, nblk, B, pos0, J);
+        part_cached(a, cache, qkv, ikw, s->dsel, nblk, B, pos0, J);
         int use_topk = 1;
         void* cargs[] = {&s->dpart, &o, &pos0, &J, &use_topk};
         launch(s->comb, (u32)d.heads, (u32)B, 1, ATT_THREADS, 1, 1, 0, cargs);
@@ -1349,40 +1415,14 @@ void attn_append_rows(AttCore* a, dptr qkv, dptr ikw, int M, int pos0) {
     attn_begin_append(a, pos0, M);
     f32 eps = a->d.idx_eps;
     dptr nohist = 0;
-    launch1(a->sh->append, (u32)M, (u32)ATT_THREADS, qkv, ikw, a->K, a->V, a->IK, a->knw, a->knb, nohist, pos0, eps);
+    const CachePtrs cache = cache_ptrs(a);
+    launch1(a->sh->append, (u32)M, (u32)ATT_THREADS, qkv, ikw, cache.K, cache.V, cache.IK, a->knw, a->knb, nohist, pos0, eps);
 }
 
 void attn_reset(AttCore* a) {
     if (a->lent) die("attn_reset: the core uses lent cache memory (attn_lend)");
     a->len = 0;
-    if (!a->progressive) return;
-    bool extra = false;
-    for (int x = 0; x < a->narr; x++) {
-        if (a->arr[x].host_mapped) {
-            if (a->arr[x].committed > (size_t)8192 * a->arr[x].stride) extra = true;
-        } else {
-            extra = extra || a->arr[x].chunks.size() > 1;
-        }
-    }
-    if (!extra) return;
-    sync();                                              // queued kernels may still read the chunks being released
-    for (int x = 0; x < a->narr; x++) {
-        CacheArr& r = a->arr[x];
-        if (r.host_mapped) {
-            if (r.committed > (size_t)8192 * r.stride) {
-                const size_t nb = (((size_t)std::min(a->max_ctx, 4096) * r.stride) + 65535u) & ~(size_t)65535u;
-                if (r.host_p) free_pinned(r.host_p);
-                r.host_p = alloc_mapped(nb, &r.p);
-                r.committed = nb;
-                if (a->o.fp8 && x == 0) { a->K = a->V = r.p; }
-                else if (!a->o.fp8 && x == 0) { a->K = r.p; }
-                else if (!a->o.fp8 && x == 1) { a->V = r.p; }
-                graphs_clear();
-            }
-        } else {
-            arr_release_from(r, 1);
-        }
-    }
+    attn_trim(a, 0);
 }
 int attn_len(AttCore* a) { return a->len; }
 void attn_truncate(AttCore* a, int len) {
@@ -1438,11 +1478,11 @@ int attn_capacity(const AttCore* a) {
     for (int x = 0; x < a->narr; x++) rows = std::min(rows, a->arr[x].committed / a->arr[x].stride);
     return (int)rows;
 }
-dptr attn_K(AttCore* a) { return a->o.fp8 ? 0 : a->K; }
-dptr attn_V(AttCore* a) { return a->o.fp8 ? 0 : a->V; }
-dptr attn_IK(AttCore* a) { return a->o.fp8 ? 0 : a->IK; }
-dptr attn_KV8(AttCore* a) { return a->o.fp8 ? a->K : 0; }
-dptr attn_IK8(AttCore* a) { return a->o.fp8 ? a->IK : 0; }
+dptr attn_K(AttCore* a) { return a->o.fp8 ? 0 : cache_ptrs(a).K; }
+dptr attn_V(AttCore* a) { return a->o.fp8 ? 0 : cache_ptrs(a).V; }
+dptr attn_IK(AttCore* a) { return a->o.fp8 ? 0 : cache_ptrs(a).IK; }
+dptr attn_KV8(AttCore* a) { return a->o.fp8 ? cache_ptrs(a).K : 0; }
+dptr attn_IK8(AttCore* a) { return a->o.fp8 ? cache_ptrs(a).IK : 0; }
 int attn_kv8_stride(const AttCore* a) { return a->o.fp8 ? (int)a->arr[0].stride : 0; }
 int attn_ik8_stride(const AttCore* a) { return a->o.fp8 ? (int)a->arr[1].stride : 0; }
 AttCacheLayout attn_cache_layout(const AttCore* a) {
@@ -1506,24 +1546,24 @@ void attn_part_geometry(const AttCore* a, int* jmax, int* nblkmax, int* nblk_tar
 }
 dptr attn_kn_w(AttCore* a) { return a->knw; }
 dptr attn_kn_b(AttCore* a) { return a->knb; }
-void attn_cache_ptrs(AttCore* a, dptr* K, dptr* V, dptr* IK) { *K = a->K; *V = a->V; *IK = a->IK; }
+void attn_cache_ptrs(AttCore* a, dptr* K, dptr* V, dptr* IK) {
+    const CachePtrs cache = cache_ptrs(a);
+    *K = cache.K; *V = cache.V; *IK = cache.IK;
+}
 size_t attn_reserve_bytes(const AttCore* a, int tokens) {
     size_t n = 0;
-    if (a->progressive) for (int x = 0; x < a->narr; x++) n += arr_grow_bytes(a, a->arr[x], tokens);
+    if (a->progressive) for (int x = 0; x < a->narr; x++) n += arr_grow_bytes(a->arr[x], tokens);
     return n;
 }
 void attn_release_memory(AttCore* a) {
     if (!a->progressive) die("attn_release_memory: the caches of this core do not grow on demand");
     sync();
-    for (int x = 0; x < a->narr; x++) if (!a->arr[x].host_mapped) arr_release_from(a->arr[x], 0);
+    for (int x = 0; x < a->narr; x++) arr_release(a->arr[x]);
 }
 void attn_lend(AttCore* a, const AttCore* w) {
-    const AttCore* o = w ? w : a;
     if (w && (w->narr != a->narr || w->o.fp8 != a->o.fp8 || w->max_ctx != a->max_ctx)) die("attn_lend: cores of different shapes");
     for (int x = 0; x < a->narr; x++) if (w && w->arr[x].stride != a->arr[x].stride) die("attn_lend: cores of different shapes");
     a->lent = w;
-    if (a->o.fp8) { a->K = a->V = o->arr[0].p; a->IK = o->arr[1].p; }
-    else { a->K = o->arr[0].p; a->V = o->arr[1].p; a->IK = o->arr[2].p; }
 }
 dptr attn_array_ptr(const AttCore* a, int x) { return (a->lent ? a->lent : a)->arr[x].p; }
 void attn_begin_append(AttCore* a, int pos0, int n) {

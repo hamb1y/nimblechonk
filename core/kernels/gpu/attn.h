@@ -1,11 +1,11 @@
 // attn.h — '*' mixers on the GPU: softmax MQA attention with the DSA indexer and K / V / indexer-key caches
 // (docs/spec/04, DESIGN.md §5.3). Caches: fp32 (default) or FP8 (AttOpts::fp8); allocated in full (default) or grown on
-// demand inside a reserved address range (AttOpts::grow).
+// demand (AttOpts::grow).
 //
 // The engine runs the projections; this module owns everything between them:
 //     qkv = mv(wqkv, x) ; ikw = mv(idx_wkw, x) ; [iq = mv(idx_wq, layernorm(x, qn_w, qn_b))] ;
 //     o = attn_step(qkv, ikw, iq) ; out = mv(wo, o)
-// attn_step never syncs. Launches per attn_step: 2 in the dense regime (every context of the batch <= idx_topk; 3 with
+// attn_step may sync on cache growth. Launches per attn_step: 2 in the dense regime (every context of the batch <= idx_topk; 3 with
 // FP8 caches), 8 in the sparse regime (5 with the single-block selection kernel, see AttOpts::big_select_from).
 //
 // Semantics fixed by this module where the spec leaves a choice:
@@ -70,12 +70,11 @@ struct AttOpts {
     // FP8 quantisation of the indexer QUERY (spec 04 §3.4): each head's query is replaced by its FP8 value (one scale
     // per (token, head)) before scoring. Only changes which idx_topk positions are selected. Independent of `fp8`.
     bool fp8_query = false;
-    // Progressive reservation: every cache array is one reserved device address range of max_ctx tokens, backed by
-    // memory chunk by chunk (CUDA virtual memory management) as the context grows; attn_step commits what the batch
-    // needs before it queues its kernels. If the driver has no VMM support the caches are allocated in full
-    // (attn_progressive() tells). See attn_set_alloc_hook.
+    // Progressive reservation: attn_step commits what the batch needs before it queues its kernels. CUDA backs a
+    // reserved range chunk by chunk (full allocation without VMM); HIP reallocates and copies the live rows.
+    // See attn_progressive() and attn_set_alloc_hook.
     bool grow = false;
-    // Growth step of one cache array in bytes (0 = 2 MB), rounded up to the driver's granularity (2 MB here). Once an
+    // Growth step of one cache array in bytes (0 = 2 MB), rounded up to the mapping granularity on CUDA. Once an
     // array holds more than 8 steps it grows by 1/8 of its committed size.
     size_t chunk_bytes = 0;
     // Sparse contexts of at least this many tokens use the multi-block selection (8 launches per step), shorter ones the
@@ -105,7 +104,7 @@ inline AttCore* attn_create(const Cfg& c, const std::vector<f32>& qn_w, const st
 
 // ---- progressive reservation (cores created with AttOpts::grow) ------------------------------------------------------
 // Process-wide allocation hook. Before a growth step that does not fit in the free VRAM (gpu::vram_free() <
-// bytes_needed, where bytes_needed = the step + the headroom below), `hook(bytes_needed, user)` is called: it should
+// bytes_needed, where bytes_needed = the allocation + the headroom below), `hook(bytes_needed, user)` is called: it should
 // free at least that much device memory (e.g. evict routed experts) and return true = "retry", or return false. It is
 // called again as long as the step still does not fit and it keeps returning true (at most 64 times). If there is no hook, if
 // the hook returns false, or after 64 fruitless calls, the step is still made when 128 MB stay free (one warning), else the
@@ -115,8 +114,8 @@ void attn_set_alloc_hook(bool (*hook)(size_t bytes_needed, void* user), void* us
 void attn_set_alloc_headroom(size_t bytes);                   // VRAM that must stay free after a growth step (default 0)
 void attn_reserve(AttCore*, int tokens);                      // commit memory for `tokens` rows now (e.g. before a long prompt)
 bool attn_try_reserve(AttCore*, int tokens, std::string* err);   // the same; false = no VRAM for it (what was committed stays), *err says why
-void attn_trim(AttCore*, int tokens);                         // gives back the chunks behind row `tokens` (>= attn_len(); syncs when there are any)
-bool   attn_progressive(const AttCore*);                      // caches really grow on demand (grow requested and VMM available)
+void attn_trim(AttCore*, int tokens);                         // releases excess capacity (tokens >= attn_len()); HIP keeps live storage if shrinking fails
+bool   attn_progressive(const AttCore*);                      // caches really grow on demand
 size_t attn_bytes_per_token(const AttCore*);                  // cache bytes per token of this core (all arrays)
 size_t attn_bytes_committed(const AttCore*);                  // device memory currently backing the caches of this core
 int    attn_capacity(const AttCore*);                         // rows that fit in the committed memory (<= max_ctx)
@@ -150,7 +149,8 @@ void attn_destroy(AttCore*);
 
 const AttDims& attn_dims(const AttCore*);
 int  attn_max_ctx(const AttCore*);
-// fp32 caches (0 for a core with FP8 caches). With AttOpts::grow only the first attn_capacity() rows are mapped.
+// With AttOpts::grow only attn_capacity() rows are backed; reacquire cache pointers after growth, trim or reset.
+// fp32 caches (0 for a core with FP8 caches).
 dptr attn_K(AttCore*);                                        // K[max_ctx][hd]
 dptr attn_V(AttCore*);                                        // V[max_ctx][hd]
 dptr attn_IK(AttCore*);                                       // IK[max_ctx][idx_dim]
@@ -211,7 +211,8 @@ dptr attn_kn_w(AttCore*);  dptr attn_kn_b(AttCore*);           // device copies 
 // The raw cache arrays as attn_step passes them to its kernels: K, V, IK (fp32 caches) or KV8, KV8, IK8 (FP8 caches).
 void attn_cache_ptrs(AttCore*, dptr* K, dptr* V, dptr* IK);
 // ---- one cache memory lent to several cores (the ingestion pass of a very long prompt: Engine::ingest "parked caches")
-// Device memory that attn_reserve(a, tokens) would still commit now, growth steps included (0: nothing to do).
+// Net additional device memory after attn_reserve(a, tokens), growth steps included. On HIP the allocation hook
+// accounts for the peak during replacement, when both old and new buffers are live.
 size_t attn_reserve_bytes(const AttCore* a, int tokens);
 // Progressive cores: gives back all the memory of the caches; attn_len() is kept, so the caller must hold a copy of the
 // rows (attn_export or its own copies) and write them back before the core is used on its own memory again. Syncs.
