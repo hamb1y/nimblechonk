@@ -439,6 +439,9 @@ else
   if [[ -f "$TMP_DIR/LICENSE" ]]; then
     cp -f "$TMP_DIR/LICENSE" "$INSTALL_DIR/LICENSE"
   fi
+  if [[ -f "$TMP_DIR/NOTICE" ]]; then
+    cp -f "$TMP_DIR/NOTICE" "$INSTALL_DIR/NOTICE"
+  fi
   if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/config/nimblechonk.example.yaml" ]]; then
     TEMPLATE_SRC="$SCRIPT_DIR/config/nimblechonk.example.yaml"
   else
