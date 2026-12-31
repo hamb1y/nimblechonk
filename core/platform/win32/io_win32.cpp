@@ -123,13 +123,14 @@ HANDLE open_companion_buffered(HANDLE orig, uint32_t flags, const std::wstring& 
     DWORD share = flags_to_share(flags);
     // Companion handle is best-effort (fails cleanly if OPEN_EXCLUSIVE was requested)
     if (share == 0) return INVALID_HANDLE_VALUE;
-    HANDLE h = ReOpenFile(orig, flags_to_access(buf_flags), share, flags_to_winflags(buf_flags));
-    if (h == INVALID_HANDLE_VALUE && !path.empty()) {
-        // ReOpenFile rejects some flag combinations; reopen by path instead.
-        h = CreateFileW(path.c_str(), flags_to_access(buf_flags), share, nullptr, OPEN_EXISTING,
-                        flags_to_winflags(buf_flags), nullptr);
+    if (!path.empty()) {
+        // Prefer reopening by path: ReOpenFile does not reliably preserve
+        // FILE_FLAG_OVERLAPPED for the companion handle.
+        HANDLE h = CreateFileW(path.c_str(), flags_to_access(buf_flags), share, nullptr, OPEN_EXISTING,
+                               flags_to_winflags(buf_flags), nullptr);
+        if (h != INVALID_HANDLE_VALUE) return h;
     }
-    return h;
+    return ReOpenFile(orig, flags_to_access(buf_flags), share, flags_to_winflags(buf_flags));
 }
 
 } // namespace
@@ -151,7 +152,7 @@ FileHandle open_file(const std::string& path, uint32_t flags, OpenError* open_er
     f->overlapped = (flags & OPEN_ASYNC) != 0;
     f->sector_size = query_sector_size_raw(h);
     if (flags & OPEN_DIRECT) {
-        f->handle_buf = open_companion_buffered(h, flags);
+        f->handle_buf = open_companion_buffered(h, flags, wp);
     }
     return FileHandle{f};
 }
