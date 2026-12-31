@@ -1,20 +1,16 @@
 ![NimbleChonk](assets/logos/nimblechonk-logo.png)
 
-> **## Upcoming Hardware Support
+> ### I will not be developing nimblechonk further due to New Years and Christmas thankyou! please do not fork or send in PRs as a major refactor is on the way. (I ran out of Gemini, if anyone would be so kind to give me access to their sub or give me credits I can continue development.) 
+> ## Upcoming Hardware Support
 >
 > Support for the following hardware is coming soon:
 >
 > - **CPU:** All Intel and AMD CPUs with AVX2 support.
-
 > - **NVIDIA:** Ampere, Ada Lovelace, Hopper and Blackwell (including RTX 30, 40 and 50 series).
-
 > - **AMD:** RDNA 3 and RDNA 4 (RX 7000 and 9000 series).
-
 > - **Intel:** Core Ultra integrated GPUs, Intel Arc integrated graphics and Arc B-series discrete GPUs (Battlemage).
-
-> 
-
-> Native support for AMD and Intel GPUs is planned, with AMD GPU support already in active development.**
+>
+> Native support for AMD and Intel GPUs is planned, with AMD GPU support already in active development.
 
 ### One-Line Install (Linux)
 
