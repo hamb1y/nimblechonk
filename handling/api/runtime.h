@@ -57,6 +57,7 @@ struct Runtime {
     std::unique_ptr<DFlash2Gen> dflash;
     DFlash2Config dflash_cfg;
     std::unique_ptr<vision::VisionEncoder> vision;
+    std::string vision_mode = "auto"; // auto | gpu | cpu
     struct VisionCacheEntry {
         u64 hash = 0;
         u64 last_used = 0;

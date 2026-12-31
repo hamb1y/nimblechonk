@@ -65,6 +65,7 @@ struct NimbleConfig {
         int gpu_experts = -1;             // -1 = auto
         double handover_mb = 256.0;
         double headroom_mb = -1.0;        // < 0 -> mirrors memory.vram_reserve_soft_mb
+        std::string vision_mode = "auto"; // auto | gpu | cpu (auto/gpu borrow transient VRAM with CPU fallback)
         bool quiet = false;
     } core;
 

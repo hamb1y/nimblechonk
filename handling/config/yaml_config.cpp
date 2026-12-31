@@ -289,6 +289,13 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "core.gpu_experts") return need_int(c.core.gpu_experts);
     if (key == "core.handover_mb") return need_dbl(c.core.handover_mb);
     if (key == "core.headroom_mb") return need_dbl(c.core.headroom_mb);
+    if (key == "core.vision_mode" || key == "vision.mode") {
+        if (!need_str(c.core.vision_mode)) return false;
+        std::string m = lower(c.core.vision_mode);
+        if (m != "auto" && m != "gpu" && m != "cpu") { err = "core.vision_mode must be auto|gpu|cpu"; return false; }
+        c.core.vision_mode = m;
+        return true;
+    }
     if (key == "core.quiet") return need_bool(c.core.quiet);
 
     // platform.*
@@ -573,6 +580,10 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("gpu-experts")) cfg.core.gpu_experts = as_int("gpu-experts");
     if (has("handover-mb")) cfg.core.handover_mb = as_dbl("handover-mb");
     if (has("headroom-mb")) cfg.core.headroom_mb = as_dbl("headroom-mb");
+    if (has("vision-mode")) {
+        std::string m = lower(trim(str("vision-mode")));
+        if (m == "auto" || m == "gpu" || m == "cpu") cfg.core.vision_mode = m;
+    }
     if (has("quiet")) cfg.core.quiet = as_bool("quiet");
 
     // tiering
@@ -698,6 +709,7 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              "  mix0_cache: %d\n"
              "  ingest_min_tokens: %d\n"
              "  ingest_keep_ram_gb: %.1f\n"
+             "  vision_mode: %s\n"
              "\n"
              "platform:\n"
              "  rt_io_thread: %s\n"
@@ -803,6 +815,7 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              c.core.mix0_cache,
              c.core.ingest_min_tokens,
              c.core.ingest_keep_ram_gb,
+             yaml_quote(c.core.vision_mode).c_str(),
              b(c.platform.rt_io_thread),
              c.tiering.half_life_tokens,
              c.tiering.lookahead,

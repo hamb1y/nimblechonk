@@ -354,7 +354,9 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
         printf("  experts2:   %.2f GiB (%s)\n", (double)st.st_size / (1024.0 * 1024.0 * 1024.0), ef2.c_str());
     }
     std::string vis = ckpt + "/vision.safetensors";
-    printf("  vision:     %s\n", stat(vis.c_str(), &st) == 0 ? "present (CPU Pixtral ViT)" : "not installed");
+    printf("  vision:     %s (mode=%s)\n",
+           stat(vis.c_str(), &st) == 0 ? "present (Pixtral ViT)" : "not installed",
+           cfg.core.vision_mode.c_str());
 
     struct statvfs vfs{};
     const char* df_target = stat(ckpt.c_str(), &st) == 0 ? ckpt.c_str() : root_d.c_str();
@@ -491,7 +493,7 @@ int main(int argc, char** argv) {
             "  --vram-gb G (0=auto)  --vram-reserve-hard-mb M (300)  --vram-reserve-soft-mb M (512)\n"
             "  --cpu-hard-cap-pct P (90)  --cpu-soft-cap-pct P (80)  --rt-io-thread on|off\n"
             "  --disk-spillover on|off  --disk-cache-dir DIR  --disk-cache-max-gb G (8.0)  --disk-min-tokens N (1024)\n"
-            "  --ctx N (262144)   --expfile auto|off|PATH  --expfile2 auto|off|PATH  --no-lock\n"
+            "  --ctx N (262144)   --vision-mode auto|gpu|cpu  --expfile auto|off|PATH  --expfile2 auto|off|PATH  --no-lock\n"
             "  --dflash PATH|off  --dflash-quant q4|fp8|bf16  --dflash-k N (4)  --dflash-block N (4)\n"
             "  --dflash-tap M (0..3)  --dflash-miss-gate X (2.5)  --dflash-no-selector\n",
             build_version().c_str());

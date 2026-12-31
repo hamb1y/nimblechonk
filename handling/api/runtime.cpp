@@ -17,6 +17,7 @@
 #include "kernels/gpu/expert.h"
 #include "kernels/gpu/linear.h"
 #include "load/json.h"
+#include "vision/vision_gpu.h"
 
 namespace nc {
 
@@ -227,14 +228,15 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                    cpu_hard_cap_pct, hard_threads, cpu_soft_cap_pct, soft_threads);
     }
 
-    // Native CPU Pixtral vision encoder (zero VRAM usage, zero slab eviction!)
+    // Pixtral vision encoder (auto/gpu borrows transient VRAM via Engine::borrow_vram_begin/end with CPU fallback)
+    vision_mode = cfg.core.vision_mode;
     if (vision::VisionEncoder::available(ck)) {
         vision.reset(new vision::VisionEncoder(ck, hard_threads));
         if (eo.verbose) {
             const auto& vc = vision->config();
-            server_log("vision: Pixtral ViT ready on CPU (%d layers, %d-dim, patch %d, merge %dx%d, %s, %d threads, 0 MiB VRAM)",
+            server_log("vision: Pixtral ViT ready (%d layers, %d-dim, patch %d, merge %dx%d, mode=%s, CPU fallback=%s %d threads)",
                        vc.num_layers, vc.hidden_size, vc.patch_size, vc.spatial_merge_size, vc.spatial_merge_size,
-                       vision->kernel_name(), vision->threads());
+                       vision_mode.c_str(), vision->kernel_name(), vision->threads());
         }
     }
 
@@ -561,7 +563,11 @@ void Runtime::update_telemetry(Telemetry& tele) {
     tele.disk_hits = radix.disk_hits();
 
     tele.vision_enabled = (vision != nullptr);
-    tele.vision_kernel = vision ? vision->kernel_name() : "";
+    tele.vision_kernel = vision
+                             ? (vision_mode == "cpu"
+                                    ? std::string(vision->kernel_name())
+                                    : ("GPU borrowed / " + std::string(vision->kernel_name())))
+                             : "";
     tele.vision_threads = vision ? vision->threads() : 0;
     tele.vision_layers = vision ? vision->config().num_layers : 0;
     tele.vision_cache_entries = vision_cache.size();
@@ -623,9 +629,46 @@ std::shared_ptr<vision::EncodedImage> Runtime::encode_image_cached(const Content
         }
         if (on_layer) on_layer(done, total);
     };
-    if (!vision->encode_bytes(part.image.data(), part.image.size(), *enc, &err, is_cancelled, layer_cb)) {
+
+    Timer t_dec;
+    vision::RgbImage rgb;
+    if (!vision::decode_image_bytes(part.image.data(), part.image.size(), rgb, &err)) {
         return nullptr;
     }
+    const double dec_ms = t_dec.ms();
+
+    Timer t_pre;
+    vision::PreprocessedImage pre = vision::preprocess_pixtral(rgb, vision->config());
+    const double pre_ms = t_pre.ms();
+
+    bool used_gpu = false;
+    if (vision_mode != "cpu" && eng && gpu::is_init()) {
+        std::string gpu_err;
+        if (vision::encode_gpu_borrowed(ck, vision->config(), pre, *eng, *enc, &gpu_err, is_cancelled, layer_cb)) {
+            used_gpu = true;
+            enc->decode_ms = dec_ms;
+            enc->preprocess_ms = pre_ms;
+        } else {
+            if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
+                err = "vision encoding cancelled";
+                return nullptr;
+            }
+            if (eo.verbose) {
+                server_log("vision: GPU borrow unavailable (%s) — falling back to CPU (%s)",
+                           gpu_err.empty() ? "unknown" : gpu_err.c_str(), vision->kernel_name());
+            }
+        }
+    }
+    if (!used_gpu) {
+        *enc = vision->encode(pre, is_cancelled, layer_cb);
+        enc->decode_ms = dec_ms;
+        enc->preprocess_ms = pre_ms;
+        if (enc->embeds.empty()) {
+            err = "vision encoding failed or cancelled";
+            return nullptr;
+        }
+    }
+
     vision_encoded_total++;
     vision_last_ms = enc->encode_ms;
     if (tele) {
@@ -635,10 +678,15 @@ std::shared_ptr<vision::EncodedImage> Runtime::encode_image_cached(const Content
         tele->vision_cache_entries = vision_cache.size() + 1;
     }
     if (eo.verbose) {
-        server_log("vision [CPU %s]: encoded %dx%d -> %d img tokens (decode %.1f ms, prep %.1f ms, ViT %.0f ms, 0 MiB VRAM)",
-                   vision->kernel_name(), enc->merged_w * vision->config().patch_size * vision->config().spatial_merge_size,
-                   enc->merged_h * vision->config().patch_size * vision->config().spatial_merge_size,
-                   enc->num_tokens(), enc->decode_ms, enc->preprocess_ms, enc->encode_ms);
+        const int pix_w = enc->merged_w * vision->config().patch_size * vision->config().spatial_merge_size;
+        const int pix_h = enc->merged_h * vision->config().patch_size * vision->config().spatial_merge_size;
+        if (used_gpu) {
+            server_log("vision [GPU borrowed]: encoded %dx%d -> %d img tokens (decode %.1f ms, prep %.1f ms, ViT %.0f ms)",
+                       pix_w, pix_h, enc->num_tokens(), enc->decode_ms, enc->preprocess_ms, enc->encode_ms);
+        } else {
+            server_log("vision [CPU %s]: encoded %dx%d -> %d img tokens (decode %.1f ms, prep %.1f ms, ViT %.0f ms, 0 MiB VRAM)",
+                       vision->kernel_name(), pix_w, pix_h, enc->num_tokens(), enc->decode_ms, enc->preprocess_ms, enc->encode_ms);
+        }
     }
     if (vision_cache.size() >= 8) {
         auto victim = std::min_element(vision_cache.begin(), vision_cache.end(),

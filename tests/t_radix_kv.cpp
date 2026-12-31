@@ -19,6 +19,7 @@
 #include "telemetry/reporter.h"
 #include "update/updater.h"
 #include "vision/img_decode.h"
+#include "vision/vision_gpu.h"
 
 using namespace nc;
 
@@ -259,6 +260,57 @@ static void test_handling_and_radix_helpers() {
     }
 }
 
+static void test_gpu_borrowed_vision() {
+    // 1. BorrowVisionLayout calculation & alignment checks (1024x1024 Pixtral Nano)
+    {
+        VisionConfig vc;
+        vc.hidden_size = 2048;
+        vc.intermediate_size = 6144;
+        vc.num_layers = 30;
+        vc.num_heads = 16;
+        vc.head_dim = 128;
+        vc.patch_size = 14;
+        vc.spatial_merge_size = 2;
+
+        vision::PreprocessedImage img;
+        img.height = 1008;
+        img.width = 1008;
+        img.grid_h = 72;
+        img.grid_w = 72;
+        img.merged_h = 36;
+        img.merged_w = 36;
+
+        vision::BorrowVisionLayout lo;
+        check(vision::compute_borrow_layout(vc, 3072, img, lo),
+              "vision_gpu: compute_borrow_layout accepts 1008x1008 Nano shape");
+        check(lo.K_patch == 588 && lo.K_patch_pad == 608 && (lo.K_patch_pad % 32) == 0,
+              "vision_gpu: pads patch_conv K=588 -> 608 (multiple of 32)");
+        check((lo.o_w % 256) == 0 && (lo.o_x % 256) == 0 && (lo.o_xn % 256) == 0 && (lo.o_work % 256) == 0,
+              "vision_gpu: all transient arena offsets are 256-byte aligned");
+        // FlashAttention-style tiled attention needs zero N*N score matrix -> total < 450 MiB for 1008x1008!
+        check(lo.total_bytes > (200ull << 20) && lo.total_bytes < (450ull << 20),
+              "vision_gpu: 1008x1008 transient VRAM footprint stays compact (< 450 MiB)");
+    }
+
+    // 2. YAML & CLI vision_mode parsing
+    {
+        NimbleConfig cfg;
+        std::string err;
+        check(parse_yaml_config("core:\n  vision_mode: cpu\n", cfg, &err) && cfg.core.vision_mode == "cpu",
+              "vision_gpu: YAML core.vision_mode parses 'cpu'");
+        apply_cli_overrides(cfg, {{"vision-mode", "gpu"}});
+        check(cfg.core.vision_mode == "gpu", "vision_gpu: CLI --vision-mode overrides to 'gpu'");
+    }
+
+    // 3. GPU NVRTC vision kernel math parity vs CPU reference
+    {
+        std::string err;
+        bool ok = vision::vision_gpu_selftest(&err);
+        if (!ok) printf("  vision_gpu_selftest detail: %s\n", err.c_str());
+        check(ok, "vision_gpu: NVRTC kernels (im2col, BF16 gemm_ex, rmsnorm, 2D RoPE, tiled attn, SwiGLU, unfold, GELU) match CPU ref");
+    }
+}
+
 int main() {
     gpu::init();
     // Non-overlapping compaction (sink=16, tail=64, len=300 -> src_tail0=236 > 80)
@@ -271,6 +323,7 @@ int main() {
     test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
     test_yaml_config();
     test_handling_and_radix_helpers();
+    test_gpu_borrowed_vision();
 
     printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
