@@ -118,12 +118,18 @@ DWORD flags_to_winflags(uint32_t flags) {
     return wf;
 }
 
-HANDLE open_companion_buffered(HANDLE orig, uint32_t flags) {
+HANDLE open_companion_buffered(HANDLE orig, uint32_t flags, const std::wstring& path = {}) {
     uint32_t buf_flags = flags & ~(OPEN_DIRECT | OPEN_CREATE_NEW | OPEN_CREATE_ALWAYS | OPEN_TEMP_DELETE);
     DWORD share = flags_to_share(flags);
     // Companion handle is best-effort (fails cleanly if OPEN_EXCLUSIVE was requested)
     if (share == 0) return INVALID_HANDLE_VALUE;
-    return ReOpenFile(orig, flags_to_access(buf_flags), share, flags_to_winflags(buf_flags));
+    HANDLE h = ReOpenFile(orig, flags_to_access(buf_flags), share, flags_to_winflags(buf_flags));
+    if (h == INVALID_HANDLE_VALUE && !path.empty()) {
+        // ReOpenFile rejects some flag combinations; reopen by path instead.
+        h = CreateFileW(path.c_str(), flags_to_access(buf_flags), share, nullptr, OPEN_EXISTING,
+                        flags_to_winflags(buf_flags), nullptr);
+    }
+    return h;
 }
 
 } // namespace
