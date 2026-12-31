@@ -98,4 +98,4 @@ updates:
 telemetry:
   offline: false               # true or --offline disables all outbound telemetry & update checks
   extended: false              # Opt-in extended telemetry (version, hardware, speeds, sanitized errors, public fork)
-  endpoint: ""                 # Optional hamb1y/stats collector origin (or NIMBLECHONK_STATS_URL env var)
+  endpoint: "https://nimblechonk-stats.pages.dev" # Stats collector origin (override via NIMBLECHONK_STATS_URL; disabled by --offline)

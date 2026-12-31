@@ -9,13 +9,14 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Include paths: clean core/ + handling/ separation
+# Include paths: clean core/ + handling/ + third_party/ separation
 set(NC_INCLUDES
     ${CMAKE_SOURCE_DIR}/core
     ${CMAKE_SOURCE_DIR}/core/kernels/cpu
     ${CMAKE_SOURCE_DIR}/core/kernels/gpu
     ${CMAKE_SOURCE_DIR}/handling
     ${CMAKE_SOURCE_DIR}/core/prefill
+    ${CMAKE_SOURCE_DIR}/third_party
 )
 
 # Capture short git commit hash when building inside a git checkout
@@ -189,3 +190,10 @@ target_include_directories(t_radix_kv PRIVATE ${NC_INCLUDES})
 target_compile_options(t_radix_kv PRIVATE ${NC_COMMON_FLAGS})
 nc_apply_arch_flags(t_radix_kv)
 target_link_libraries(t_radix_kv PRIVATE nc_handling)
+
+# CPU-only HTTP/JSON/SSE handling layer unit & localhost integration tests
+add_executable(t_handling tests/t_handling.cpp)
+target_include_directories(t_handling PRIVATE ${NC_INCLUDES})
+target_compile_options(t_handling PRIVATE ${NC_COMMON_FLAGS})
+nc_apply_arch_flags(t_handling)
+target_link_libraries(t_handling PRIVATE nc_handling)

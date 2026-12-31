@@ -160,6 +160,7 @@ struct Telemetry {
                         const std::string& finish_reason, const std::string& cache_mode);
     std::string to_metrics_json();
     std::string to_health_json();
+    std::string to_logs_json();
 };
 
 extern Telemetry* g_tele;

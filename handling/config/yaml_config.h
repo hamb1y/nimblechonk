@@ -130,7 +130,7 @@ struct NimbleConfig {
     struct {
         bool offline = false;                // --offline disables all outbound telemetry & update checks
         bool extended = false;               // Opt-in extended telemetry (prompted in install.sh)
-        std::string endpoint;                // hamb1y/stats collector origin (override via NIMBLECHONK_STATS_URL)
+        std::string endpoint = "https://nimblechonk-stats.pages.dev"; // stats collector origin (override via NIMBLECHONK_STATS_URL; disabled by --offline)
         std::string id_path = "~/.config/nimblechonk/installation_id";
         std::string spool_path = "~/.cache/nimblechonk/telemetry_spool.json";
     } telemetry;

@@ -236,13 +236,13 @@ static void test_handling_and_radix_helpers() {
     {
         std::vector<ChatMessage> out;
         std::string err;
-        Json bad_empty = Json::parse("[]", 2);
+        nlohmann::json bad_empty = nlohmann::json::parse("[]");
         check(!parse_messages_json(bad_empty, out, err) && !err.empty(),
               "http_proto: rejects empty messages array cleanly");
 
         err.clear();
         const char* bad_img_raw = "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{}}]}]";
-        Json bad_img = Json::parse(bad_img_raw, strlen(bad_img_raw));
+        nlohmann::json bad_img = nlohmann::json::parse(bad_img_raw);
         check(!parse_messages_json(bad_img, out, err) && !err.empty(),
               "http_proto: rejects missing image_url cleanly");
 
