@@ -115,4 +115,4 @@ nimblechonk config                                # Print effective ~/.config/ni
 
 See **[AGENTS.md](AGENTS.md)** for repository architecture, build/test commands, and engineering standards.
 
-BSD 3-Clause License — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Adapted from [ChonkStream](https://github.com/Straull/ChonkStream) (MIT License) for core kernels, tiering foundations, and ideas.
+**Hamb License 1.0** (BSD 3-Clause + Attribution + No Major Commercial + Hard-Fork Notice) — see [LICENSE](LICENSE), [NOTICE](NOTICE), and the [hamb-license repository](https://github.com/hamb1y/hamb-license). Adapted from [ChonkStream](https://github.com/Straull/ChonkStream) (MIT License) for core kernels, tiering foundations, and ideas; ChonkStream-derived portions remain under the MIT License.
