@@ -100,20 +100,6 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
                           u2 ? u2 + (dptr)((size_t)r0 * (size_t)width * sizeof(f32)) : 0, rw, rho, rr, n_r, ln_eps);
         }
     };
-    auto tap_block = [&](int b) {
-        if (!opt_.dflash_taps || !m.tap_buf) return;
-        const int slot = dflash_tap_slot(b);
-        if (slot < 0) return;
-        const int mode = opt_.dflash_tap_mode;
-        if (mode == 3) {
-            gpu::dflash_tap_read_streams(m.S, m.tap_buf, B, H, slot, nullptr, 0, eps, false, 0, gpu::run_if());
-        } else if (mode == 2 || b + 1 >= n_run_) {
-            gpu::dflash_tap_read_streams(m.S, m.tap_buf, B, H, slot, m.r_out, mode == 1 ? 0 : m.g_out, eps, mode != 1, -1, gpu::run_if());
-        } else {
-            const Blk& nx = m.blk[(size_t)b + 1];
-            gpu::dflash_tap_read_streams(m.S, m.tap_buf, B, H, slot, nx.c_mix.r, mode == 1 ? 0 : nx.g_mix, eps, mode != 1, -1, gpu::run_if());
-        }
-    };
     gpu::Read rd[4];
     int nr = next_reads(-1, true, rd);
     streams_init_read_b(m.S, m.emb_d, B, H, rd, nr, eps);
@@ -162,7 +148,6 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         if (k.spec.ffn == 0) {
             nr = next_reads(b, true, rd);
             residual_n_b(m.S, B, H, m.u, 0, k.c_mix.w, k.c_mix.rho, rd, nr, eps);
-            tap_block(b);
             return;
         }
         gpu::Read rf;
@@ -173,7 +158,6 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         nr = next_reads(b, true, rd);
         ffn_b(k.w1, k.w2, m.f, m.ftmp, m.u2, B, c.act_clamp);
         residual_n_b(m.S, B, H, m.u2, 0, k.c_ffn.w, k.c_ffn.rho, rd, nr, eps);
-        tap_block(b);
     };
     // router (+ prediction for every row), readback, mixer, shared expert; readback layout: B router rows, then per
     // depth B rows of predicted logits
@@ -243,7 +227,6 @@ const LogitCands* Engine::step_rows(const int* toks, int B, f32 delta) {
         const Blk& k = m.blk[(size_t)b];
         mv_b(k.up, m.zn, m.routed, B);
         residual_n_b(m.S, B, H, m.routed, u2_of(k), k.c_ffn.w, k.c_ffn.rho, r, n, eps);
-        tap_block(b);
     };
     std::vector<f32> pk((size_t)std::max(E, 1));
     std::vector<int> pid;

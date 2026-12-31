@@ -13,8 +13,9 @@ OBJ = BUILD / "pyobj"
 OBJ.mkdir(parents=True, exist_ok=True)
 
 INC_DIRS = [
-    ROOT / "core" / "platform",
     ROOT / "core",
+    ROOT / "core" / "kernels" / "cpu",
+    ROOT / "core" / "kernels" / "gpu",
     ROOT / "handling",
     ROOT / "core" / "prefill",
 ]
@@ -23,19 +24,17 @@ BASE_FLAGS = [
     "-O3", "-std=c++20", "-ffp-contract=off",
     "-Wno-unused-function", "-Wno-unknown-pragmas", "-Wno-sign-compare",
     '-DNC_COMMIT="linux"',
-    '-DNC_BUILD_TIME="2026-12-27"',
-    "-I", str(ROOT / "core" / "platform"),
+    '-DNC_BUILD_TIME="2026-12-30"',
     "-I", str(ROOT / "core"),
+    "-I", str(ROOT / "core" / "kernels" / "cpu"),
+    "-I", str(ROOT / "core" / "kernels" / "gpu"),
     "-I", str(ROOT / "handling"),
     "-I", str(ROOT / "core" / "prefill"),
-    "-include", str(ROOT / "core" / "platform" / "crt_compat.h"),
 ]
 
 TARGETS = {
     "nimblechonk": "handling/cli/main.cpp",
-    "xf_expfile": "tools/xf_expfile.cpp",
     "xf_expfile2": "tools/xf_expfile2.cpp",
-    "bench_dflash2": "tools/bench_dflash2.cpp",
     "t_linux_uring": "tests/t_linux_uring.cpp",
 }
 
@@ -63,9 +62,10 @@ def collect_sources(main_rel: str) -> list[pathlib.Path]:
                     if cpp != cand and cpp.is_file():
                         stack.append(cpp)
                     break
-    plat = (ROOT / "core/platform/win_compat.cpp").resolve()
-    if plat not in cpps:
-        cpps.append(plat)
+    for plat_name in ("io_linux.cpp", "mem_linux.cpp", "cpu_linux.cpp", "dl_linux.cpp", "fs_linux.cpp"):
+        plat = (ROOT / "core/platform/linux" / plat_name).resolve()
+        if plat.is_file() and plat not in cpps:
+            cpps.append(plat)
     return sorted(set(cpps))
 
 
@@ -78,9 +78,9 @@ def compile_one(src: pathlib.Path) -> tuple[pathlib.Path, int, str]:
     obj = obj_for(src)
     arch = ["-march=x86-64-v3"] if src.name.endswith("_avx2.cpp") else ["-march=native"]
     if obj.exists() and obj.stat().st_mtime > src.stat().st_mtime:
-        wh = ROOT / "core/platform/windows.h"
+        ph = ROOT / "core/platform/platform.h"
         bp = ROOT / "build.py"
-        if obj.stat().st_mtime > max(wh.stat().st_mtime, bp.stat().st_mtime):
+        if obj.stat().st_mtime > max(ph.stat().st_mtime, bp.stat().st_mtime):
             return (obj, 0, "")
     cmd = [CXX, "-c", str(src), "-o", str(obj)] + arch + BASE_FLAGS
     r = subprocess.run(cmd, capture_output=True, text=True)

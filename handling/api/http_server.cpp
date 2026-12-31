@@ -7,7 +7,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <windows.h>
+#include "platform/cpu.h"
 
 #include <chrono>
 #include <cmath>

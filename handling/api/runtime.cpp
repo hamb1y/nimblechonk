@@ -1,9 +1,6 @@
 // runtime.cpp — Core Runtime lifecycle, guardrails, telemetry snapshot, vision cache, and inference loops.
 #include "api/runtime.h"
 
-#include <sys/stat.h>
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +14,10 @@
 #include "kernels/gpu/expert.h"
 #include "kernels/gpu/linear.h"
 #include "load/json.h"
+#include "platform/cpu.h"
+#include "platform/fs.h"
+#include "platform/io.h"
+#include "platform/mem.h"
 
 namespace nc {
 
@@ -25,7 +26,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     stop_flag = stop_flag_in;
 
     // Platform io_uring CQE reaper RT knob (reaper is always pinned to spare core 0)
-    nc_platform_set_rt_io_thread(cfg.platform.rt_io_thread);
+    plat::set_rt_io_thread(cfg.platform.rt_io_thread);
 
     // Guardrail parameters
     ram_limit_gib = cfg.memory.ram_limit_gib;
@@ -52,7 +53,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     if (ckpt_dir.empty()) ckpt_dir = env_utf8("NC_CKPT");
     if (ckpt_dir.empty()) die("specify model.checkpoint in YAML or --ckpt DIR (or NC_CKPT)");
 
-    mkdir((root_dir + "/data").c_str(), 0755);
+    plat::create_directory(root_dir + "/data");
 
     // Kernel cache
     std::string kcache = cfg.tiering.kernel_cache;
@@ -144,27 +145,6 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     use_gpu_sample = cfg.core.gpu_sample;
     ingest_min = cfg.core.ingest_min_tokens;
 
-    // Optional DFlash2 speculative drafter
-    if (cfg.dflash2.enabled && !cfg.dflash2.model_dir.empty()) {
-        dflash_cfg.model_dir = expand_yaml_string(cfg.dflash2.model_dir);
-        dflash_cfg.quant = gpu::dflash_quant_parse(cfg.dflash2.quant);
-        dflash_cfg.verify_k = cfg.dflash2.verify_k;
-        dflash_cfg.draft_block = std::max(cfg.dflash2.draft_block, cfg.dflash2.verify_k);
-        dflash_cfg.miss_gate = cfg.dflash2.miss_gate;
-        dflash_cfg.tap_mode = cfg.dflash2.tap_mode;
-        dflash_cfg.use_selector = cfg.dflash2.use_selector;
-        dflash_cfg.selector_top_k = cfg.dflash2.selector_top_k;
-        eo.dflash_taps = true;
-        eo.dflash_tap_mode = dflash_cfg.tap_mode;
-        eo.dflash_tap_cap = dflash_cfg.tap_cap;
-        eo.max_rows = std::max(eo.max_rows, std::clamp(dflash_cfg.verify_k, 2, 8));
-        eo.mtp = false;
-        eo.two_rows = false;
-        eo.draft_head = false; // frees 160 MB VRAM (~48 more hot VRAM expert slots) when DFlash2 handles drafting
-        mtp_spec.on = false;
-        dflash.reset(new DFlash2Gen());
-    }
-
     io.gemm_order = 1;
     io.io_graded = true;
     // Keep 0.75 GiB OS margin during ingest (Engine::ingest self-grades reader buffers down to ~14 MiB and shrinks
@@ -178,12 +158,6 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
         server_log("dense weights: 12-bit packing %s", cfg.core.pack12 ? "ON" : "off");
         server_log("vram guardrails: hard floor %.0f MiB (NVML), soft reserve %.0f MiB",
                    vram_reserve_hard_mb, vram_reserve_soft_mb);
-    }
-
-    // Load DFlash2 BEFORE Engine sizes the expert slab so the slab automatically accounts for
-    // DFlash2's exact VRAM footprint while strictly preserving the 300 MiB hard / 512 MiB soft floors.
-    if (dflash) {
-        dflash->load(dflash_cfg, eo.verbose);
     }
 
     eng.reset(new Engine(ck, eo));
@@ -209,7 +183,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     }
 
     // CPU expert pool with physical-core hard + soft cap guardrails
-    phys_cores_total = nc_platform_physical_cores();
+    phys_cores_total = plat::physical_core_count();
     hard_threads = std::max(1, (int)std::floor((double)phys_cores_total * (double)cpu_hard_cap_pct / 100.0));
     soft_threads = std::max(1, std::min(hard_threads, (int)std::floor((double)phys_cores_total * (double)cpu_soft_cap_pct / 100.0)));
     int target_threads = (cfg.core.threads > 0) ? std::min(cfg.core.threads, hard_threads) : hard_threads;
@@ -241,18 +215,17 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     // TierOptions with hard RAM ceiling (default 0 = auto: total system RAM - 4 GiB) and SOFT OS MemAvailable reserve.
     // Reserve +0.75 GiB headroom when kv_host_kv is enabled so long-context host-mapped FP8 K/V + prefill reader buffers
     // keep MemAvailable cleanly above the 3.0 GiB hard floor.
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    GlobalMemoryStatusEx(&ms);
+    plat::SystemMemory ms{};
+    plat::query_system_memory(&ms);
     const double gib = 1024.0 * 1024.0 * 1024.0;
-    const double total_ram_gib = (double)ms.ullTotalPhys / gib;
+    const double total_ram_gib = (double)ms.total_phys / gib;
     const double eff_ram_limit_gib = (ram_limit_gib > 0.0)
                                          ? ram_limit_gib
                                          : std::max(0.0, total_ram_gib - ram_reserve_soft_gib);
     ram_limit_gib = eff_ram_limit_gib;
     const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
     const double extra_host_kv_gib = cfg.memory.kv_host_kv ? 0.75 : 0.0;
-    const double avail_ram = std::max(0.0, (double)ms.ullAvailPhys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
+    const double avail_ram = std::max(0.0, (double)ms.avail_phys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
     const double cap_ram = std::max(0.0, (eff_ram_limit_gib - extra_host_kv_gib) * gib);
     double ram = std::min(cap_ram, avail_ram);
     ram -= (double)std::max(0, std::min(eo.emb_cache, c.vocab) - 5120) * (double)c.dim * 2.0;
@@ -273,7 +246,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     to.evict_by_use = (cfg.tiering.evict_by == "use");
     to.miss_split = cfg.tiering.miss_split;
     to.miss_split_all = true;
-    to.expfile_vram = true;
+    to.expfile2_vram = true;
     to.max_rows = eng->options().step_rows();
     to.verbose = eo.verbose;
 
@@ -285,27 +258,21 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
         } else {
             to.topics_path = resolve_path(root_dir, cfg.tiering.topics);
         }
-        if (cfg.tiering.topics_any_ident) setenv("NC_TOPICS_ANY_IDENT", "1", 0);
+        if (cfg.tiering.topics_any_ident && plat::get_env("NC_TOPICS_ANY_IDENT").empty()) {
+            plat::set_env("NC_TOPICS_ANY_IDENT", "1");
+        }
     }
     if (ck.is_ncxmodel) {
-        to.expfile_path.clear();
         to.expfile2_path = ck.ncx_expfile2_path;
         if (eo.verbose) {
             server_log("ncxmodel: using self-contained NimbleChonkXModel bundle (%s)", ck.dir().c_str());
         }
-    } else {
-        if (cfg.tiering.expfile != "off") {
-            to.expfile_path = (cfg.tiering.expfile == "auto" || cfg.tiering.expfile == "v1")
-                                  ? find_data_file(exe_dir, root_dir, "experts.ncx")
-                                  : resolve_path(root_dir, cfg.tiering.expfile);
-        }
-        if (cfg.tiering.expfile2 != "off") {
-            std::string p2 = (cfg.tiering.expfile2 == "auto")
-                                 ? find_data_file(exe_dir, root_dir, "experts2.ncx")
-                                 : resolve_path(root_dir, cfg.tiering.expfile2);
-            if (!p2.empty() && cpu->fast() && cpu->threads() >= 3) {
-                to.expfile2_path = p2;
-            }
+    } else if (cfg.tiering.expfile2 != "off") {
+        std::string p2 = (cfg.tiering.expfile2 == "auto")
+                             ? find_data_file(exe_dir, root_dir, "experts2.ncx")
+                             : resolve_path(root_dir, cfg.tiering.expfile2);
+        if (!p2.empty() && cpu->fast() && cpu->threads() >= 3) {
+            to.expfile2_path = p2;
         }
     }
 
@@ -314,7 +281,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
         size_t ssd_exp = n_exp - (size_t)eo.vram_slots - std::min(n_exp - (size_t)eo.vram_slots, ram_exp);
         server_log("tiers: %zu experts (%.2f MB ea): %d VRAM (%.2f GB), %.2f GiB RAM (%zu experts, %.1f GiB avail, cap %.1f GiB), %zu SSD",
                    n_exp, (double)rec / 1e6, eo.vram_slots, (double)eo.vram_slots * (double)rec / 1e9,
-                   (double)to.ram_bytes / gib, ram_exp, (double)ms.ullAvailPhys / gib,
+                   (double)to.ram_bytes / gib, ram_exp, (double)ms.avail_phys / gib,
                    eff_ram_limit_gib, ssd_exp);
     }
 
@@ -358,12 +325,6 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     }
     tiers->conversation_abort();
     eng->reset();
-    if (dflash) {
-        eng->set_ingest_tap_callback([this](const f32* taps, int n_tok) {
-            if (dflash) dflash->on_prefill_taps(taps, n_tok);
-        });
-        dflash->reset();
-    }
     eng->ensure_free();
     eng->reset_stats();
     tiers->reset_stats();
@@ -376,7 +337,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
 
 void Runtime::enforce_resource_guardrails() {
     // 1. RAM Hard + Soft Guardrails (checked via /proc/meminfo MemAvailable on engine thread)
-    const double avail_gib = nc_platform_mem_available_gib();
+    const double avail_gib = plat::mem_available_gib();
     if (avail_gib > 0.0) {
         if (avail_gib < ram_reserve_hard_gib) {
             size_t ev = radix.evict_ram_checkpoints(0, /*keep_root_only=*/true);
@@ -400,7 +361,7 @@ void Runtime::enforce_resource_guardrails() {
 
     // 2. CPU Soft Cap Guardrail (throttle active workers under elevated /proc/loadavg)
     if (cpu && soft_threads < hard_threads) {
-        const double load1 = nc_platform_loadavg_1m();
+        const double load1 = plat::loadavg_1m();
         const double soft_thresh = (double)phys_cores_total * ((double)cpu_soft_cap_pct / 100.0);
         const int cur = cpu->active_threads();
         if (load1 > soft_thresh) {
@@ -410,7 +371,7 @@ void Runtime::enforce_resource_guardrails() {
                 server_log("guardrail [CPU SOFT]: loadavg=%.2f > %.1f — throttling workers to %d / %d physical cores",
                            load1, soft_thresh, phys_cores_used, phys_cores_total);
             }
-            sched_yield();
+            plat::yield_thread();
         } else if (cur != hard_threads) {
             cpu->set_active_threads(hard_threads);
             phys_cores_used = cpu->active_threads();
@@ -442,7 +403,6 @@ bool Runtime::maybe_compact_kv_window() {
         radix.kv_ids.resize((size_t)new_pos);
     }
     radix.last_conv.eos = false;
-    if (dflash) dflash->reset();
     if (eo.verbose) {
         server_log("kv-window: compacted KV cache %d -> %d tokens (sink=%d, tail=%d; 45 GDP recurrent states preserved)",
                    old_pos, new_pos, sink, keep_tail);
@@ -455,7 +415,7 @@ void Runtime::save_usage() {
 }
 
 void Runtime::clear_kv_and_ckpts() {
-    radix.clear(eng.get(), dflash.get());
+    radix.clear(eng.get());
 }
 
 void Runtime::update_telemetry(Telemetry& tele) {
@@ -519,9 +479,9 @@ void Runtime::update_telemetry(Telemetry& tele) {
     tele.cpu_kernel = cpu ? cpu->kernel_name() : "";
     tele.cpu_threads = cpu ? cpu->threads() : 0;
     tele.ctx_max = eo.max_ctx;
-    tele.expfile_active = tiers->expfile_active();
+    tele.expfile_active = false;
     tele.expfile2_active = tiers->expfile2_active();
-    tele.expfile_status = tiers->expfile_status();
+    tele.expfile_status.clear();
     tele.expfile2_status = tiers->expfile2_status();
 
     tele.n_moe = n_moe;
@@ -571,7 +531,7 @@ void Runtime::update_telemetry(Telemetry& tele) {
     tele.ram_limit_gib = ram_limit_gib;
     tele.ram_hard_gib = ram_reserve_hard_gib;
     tele.ram_soft_gib = ram_reserve_soft_gib;
-    tele.ram_avail_gib = nc_platform_mem_available_gib();
+    tele.ram_avail_gib = plat::mem_available_gib();
     tele.vram_hard_mb = vram_reserve_hard_mb;
     tele.vram_soft_mb = vram_reserve_soft_mb;
     tele.cpu_hard_pct = cpu_hard_cap_pct;
@@ -692,7 +652,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     size_t first = 0;
     // Critical OOM RAM guardrail: Engine::ingest self-grades down to a ~14 MiB reader and shrinks segments,
     // so only skip layer-major prefill under extreme OS OOM pressure (< 0.75 GiB MemAvailable).
-    const double mem_avail_gib = nc_platform_mem_available_gib();
+    const double mem_avail_gib = plat::mem_available_gib();
     const double ingest_min_avail_gib = std::min(0.75, ram_reserve_hard_gib);
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
 
@@ -710,7 +670,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 tele->live_prefill_total = grand_total;
                 tele->live_prefill_s = dt;
                 tele->live_prefill_tps = ptps;
-                tele->ram_avail_gib = nc_platform_mem_available_gib();
+                tele->ram_avail_gib = plat::mem_available_gib();
                 tele->vram_free_gb = (double)gpu::mem_free() / 1e9;
             }
             if (on_prefill_progress) on_prefill_progress(done_total, grand_total);
@@ -734,7 +694,6 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             int got = eng->ingest(feed.data() + begin_idx, n_chunk, io_run, &is, ov_chunk);
             if (io_run.cancel()) {
                 radix.kv_ids.clear();
-                if (dflash) dflash->reset();
                 return false;
             }
             if (got != n_chunk && n_chunk >= 256) {
@@ -748,7 +707,6 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is, ov_chunk);
                 if (io_low.cancel()) {
                     radix.kv_ids.clear();
-                    if (dflash) dflash->reset();
                     return false;
                 }
             }
@@ -765,7 +723,6 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             server_log("guardrail [RAM OOM]: MemAvailable=%.2f GiB < %.2f GiB critical floor — skipping layer-major ingest, using low-RAM token prefill",
                        mem_avail_gib, ingest_min_avail_gib);
         }
-        std::vector<f32> df_tap_tmp;
         for (size_t i = begin_idx; i < end_idx; ++i) {
             emit_prog((int)(i - begin_idx), n_chunk);
             if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
@@ -774,12 +731,6 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             const f32* ov_tok = embed_override ? embed_override[common + i] : nullptr;
             if (ov_tok) eng->step_embed(ov_tok, false);
             else eng->step(feed[i], false);
-            if (dflash && eng->dflash_taps_dev()) {
-                const size_t tw = 5 * (size_t)eng->cfg().dim;
-                df_tap_tmp.resize(tw);
-                gpu::download(df_tap_tmp.data(), eng->dflash_taps_dev(), tw * sizeof(f32));
-                dflash->on_prefill_taps(df_tap_tmp.data(), 1);
-            }
             radix.kv_ids.push_back(feed[i]);
         }
         return true;
@@ -875,55 +826,6 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tg;
     auto stopped = [&]() { return stop_flag && stop_flag->load(); };
 
-    if (dflash && dflash->loaded() && max_new > 1) {
-        res.n_gen = 1;
-        bool cont = on_token(tok_id);
-        if (tok_id == eos_id) {
-            res.finish_reason = "stop";
-            res.hit_eos = true;
-        } else if (!cont) {
-            res.finish_reason = "stop";
-        } else {
-            DFlash2Stats dfst;
-            std::vector<int> stops = {eos_id};
-            dflash->generate(*eng, tiers.get(), tok_id, /*has_last_tap=*/true, max_new - 1,
-                             sp, smp, stops, [&](int tid) -> bool {
-                res.n_gen++;
-                if (tele && (res.n_gen == 1 || res.n_gen == 4 || (res.n_gen & 15) == 0)) {
-                    double dt = tg.sec();
-                    double ltps = (res.n_gen >= 2 && dt >= 0.02) ? (double)res.n_gen / dt : 0.0;
-                    std::lock_guard<std::mutex> lk(tele->mu);
-                    tele->live_gen_tokens = res.n_gen;
-                    tele->live_gen_s = dt;
-                    if (ltps > 0.0) tele->live_decode_tps = ltps;
-                    tele->live_tokens = (int)radix.kv_ids.size();
-                }
-                if (tid == eos_id) {
-                    res.finish_reason = "stop";
-                    res.hit_eos = true;
-                    on_token(tid);
-                    return false;
-                }
-                if (stopped()) { res.finish_reason = "length"; return false; }
-                if (!on_token(tid)) { res.finish_reason = "stop"; return false; }
-                return true;
-            }, &dfst, [&](int fed_tid) {
-                // Exact kv_ids tracking: only tokens committed into Engine KV cache
-                radix.kv_ids.push_back(fed_tid);
-            });
-            if (eo.verbose && dfst.rounds > 0) {
-                server_log("dflash2: %llu rounds, accept %.2f/round (%.1f%%), draft %.1f ms, head %.1f ms, sel %.1f ms, verify %.1f ms, bypass %llu",
-                           (unsigned long long)dfst.rounds, dfst.mean_accept_len(), dfst.accept_rate() * 100.0,
-                           dfst.draft_ms, dfst.head_ms, dfst.selector_ms, dfst.verify_ms,
-                           (unsigned long long)dfst.bypassed_by_gate);
-            }
-        }
-        NC_ASSERT((int)radix.kv_ids.size() == eng->pos());
-        res.t_gen = tg.sec();
-        res.t2 = tiers->stats();
-        return res;
-    }
-
     std::unique_ptr<DraftGen> dg;
     if (gs && max_new > 1) {
         MtpSpec ms = mtp_spec;
@@ -947,7 +849,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             tele->vram_hits = st.hits_vram;
             tele->ram_hits = st.hits_ram;
             tele->misses = st.misses;
-            tele->ram_avail_gib = nc_platform_mem_available_gib();
+            tele->ram_avail_gib = plat::mem_available_gib();
         }
 
         bool keep_going = on_token(tok_id);
@@ -1000,7 +902,7 @@ RunResult Runtime::run_completion(const std::vector<int>& ids, const SamplerPara
                                   const std::function<bool()>& is_cancelled) {
     radix.last_conv.eos = false;
     std::string mode;
-    size_t common = radix.resolve_prefix_ids(*eng, dflash.get(), ids, reuse_kv, mode);
+    size_t common = radix.resolve_prefix_ids(*eng, ids, reuse_kv, mode);
     return run_with_prefix(ids, common, mode, sp, max_new, reuse_kv, tele, on_token,
                            on_prefill_progress, is_cancelled);
 }
@@ -1088,8 +990,8 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         std::vector<int> pre_ids(ids.begin(), ids.begin() + (ptrdiff_t)first_img);
         std::string mode;
         size_t common = pre_ids.empty()
-                            ? (radix.clear(eng.get(), dflash.get()), mode = "cold-reset", (size_t)0)
-                            : radix.resolve_prefix_ids(*eng, dflash.get(), pre_ids, true, mode);
+                            ? (radix.clear(eng.get()), mode = "cold-reset", (size_t)0)
+                            : radix.resolve_prefix_ids(*eng, pre_ids, true, mode);
         if (common > first_img) common = first_img;
         return run_with_prefix(ids, common, mode, sp, max_new, false, tele, on_token,
                                on_prefill_progress, is_cancelled, 0, embed_ov.data());
@@ -1097,7 +999,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
 
     size_t common = 0;
     std::string mode;
-    std::vector<int> ids = radix.resolve_chat(*eng, dflash.get(), tok, eos_id, msgs, effort, tools_json, common, mode);
+    std::vector<int> ids = radix.resolve_chat(*eng, tok, eos_id, msgs, effort, tools_json, common, mode);
     size_t sys_anchor = 0;
     if (radix.opts.enabled && common == 0 &&
         ((!msgs.empty() && msgs[0].role == "system") || !tools_json.empty())) {

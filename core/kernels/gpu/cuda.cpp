@@ -1,6 +1,10 @@
 #include "cuda.h"
 #include "graph.h"
-#include <windows.h>
+#include "platform/cpu.h"
+#include "platform/dl.h"
+#include "platform/fs.h"
+#include "platform/io.h"
+#include "platform/platform.h"
 #include <immintrin.h>
 #include <type_traits>
 #include <algorithm>
@@ -19,7 +23,7 @@ typedef void* CUmodule;
 typedef void* CUstream;
 typedef void* nvrtcProgram;
 
-#define CU_FN(ret, name, ...) static ret(__stdcall* name)(__VA_ARGS__) = nullptr
+#define CU_FN(ret, name, ...) static ret(NC_STDCALL* name)(__VA_ARGS__) = nullptr
 CU_FN(CUresult, cuInit, unsigned);
 CU_FN(CUresult, cuDeviceGet, CUdevice*, int);
 CU_FN(CUresult, cuDeviceGetName, char*, int, CUdevice);
@@ -83,8 +87,8 @@ static size_t g_total = 0;
 static CUcontext g_ctx = nullptr;
 static thread_local bool g_side = false;           // use_context() was called on this thread
 
-template <class T> static void bind(HMODULE h, const char* n, T& fp) {
-    fp = (T)(void*)GetProcAddress(h, n);
+template <class T> static void bind(plat::LibHandle h, const char* n, T& fp) {
+    fp = (T)plat::dl_sym(h, n);
     if (!fp) die("CUDA: missing symbol %s", n);
 }
 #define BIND(h, f) bind(h, #f, f)
@@ -144,52 +148,35 @@ void set_kernel_cache(const std::vector<std::string>& candidates, u64 max_bytes)
 std::string kernel_cache_dir() { return g_kc_dir; }
 std::string kernel_cache_desc() { return g_kc_desc; }
 
-static std::wstring kc_wide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)(n > 0 ? n : 0), L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    return w;
+static std::string kc_env(const char* name) {
+    return plat::get_env(name);
 }
-static std::string kc_env(const wchar_t* name) {     // the process environment as the driver will see it; "" = not set
-    wchar_t buf[2048];
-    const DWORD n = GetEnvironmentVariableW(name, buf, 2048);
-    if (n == 0 || n >= 2048) return n >= 2048 ? std::string("(long value)") : std::string();
-    const int len = WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, nullptr, 0, nullptr, nullptr);
-    std::string s((size_t)(len > 0 ? len : 0), '\0');
-    if (len > 0) WideCharToMultiByte(CP_UTF8, 0, buf, (int)n, s.data(), len, nullptr, nullptr);
-    return s;
-}
-static void kc_setenv(const wchar_t* name, const std::wstring& value) {
-    SetEnvironmentVariableW(name, value.c_str());     // the process environment block (read by the driver)
-    _wputenv_s(name, value.c_str());                  // and this module's C runtime copy
+static void kc_setenv(const char* name, const std::string& value) {
+    plat::set_env(name, value.c_str());
 }
 // creates the folder and its parents, then checks that a file can be written in it
 static bool kc_usable(const std::string& dir) {
-    std::wstring w = kc_wide(dir);
-    while (!w.empty() && (w.back() == L'\\' || w.back() == L'/')) w.pop_back();
-    if (w.empty()) return false;
-    for (size_t i = 1; i <= w.size(); i++) {
-        if (i < w.size() && w[i] != L'\\' && w[i] != L'/') continue;
-        const std::wstring part = w.substr(0, i);
-        if (part.size() == 2 && part[1] == L':') continue;                    // drive letter
-        if (part.back() == L'\\' || part.back() == L'/') continue;               // repeated separator
-        if (!CreateDirectoryW(part.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-            if (i == w.size()) return false;
-        }
+    std::string p = plat::normalize_path(dir);
+    while (!p.empty() && (p.back() == '\\' || p.back() == '/')) p.pop_back();
+    if (p.empty()) return false;
+    for (size_t i = 1; i <= p.size(); i++) {
+        if (i < p.size() && p[i] != '\\' && p[i] != '/') continue;
+        const std::string part = p.substr(0, i);
+        if (part.size() == 2 && part[1] == ':') continue;
+        if (part.back() == '\\' || part.back() == '/') continue;
+        if (!plat::create_directory(part) && i == p.size()) return false;
     }
-    const DWORD at = GetFileAttributesW(w.c_str());
-    if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) return false;
-    const std::wstring probe = w + L"\\.write_test_" + std::to_wstring(GetCurrentProcessId());
-    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
+    if (!plat::is_directory(p)) return false;
+    const std::string probe = p + "/.write_test_" + std::to_string(plat::current_process_id());
+    plat::FileHandle h = plat::open_file(probe, plat::OPEN_WRITE | plat::OPEN_CREATE_ALWAYS | plat::OPEN_TEMP_DELETE);
+    if (!h) return false;
+    plat::close_file(h);
     return true;
 }
-// before nvcuda.dll is loaded: point the driver's cache to the first usable candidate (cuda.h)
+// before libcuda / nvcuda.dll is loaded: point the driver's cache to the first usable candidate (cuda.h)
 static void kc_apply() {
     if (g_kc_cand.empty()) { g_kc_desc = "driver default"; return; }
-    const std::string user_path = kc_env(L"CUDA_CACHE_PATH");
+    const std::string user_path = kc_env("CUDA_CACHE_PATH");
     if (!user_path.empty()) { g_kc_desc = "CUDA_CACHE_PATH from the environment: " + user_path + " (left as set)"; return; }
     std::string chosen, refused;
     for (const std::string& c : g_kc_cand) {
@@ -199,33 +186,33 @@ static void kc_apply() {
     }
     if (chosen.empty()) { g_kc_desc = "driver default (no writable folder: " + refused + ")"; return; }
     while (chosen.size() > 3 && (chosen.back() == '\\' || chosen.back() == '/')) chosen.pop_back();
-    kc_setenv(L"CUDA_CACHE_PATH", kc_wide(chosen));
+    kc_setenv("CUDA_CACHE_PATH", chosen);
     std::string limit;
-    const std::string user_max = kc_env(L"CUDA_CACHE_MAXSIZE");
+    const std::string user_max = kc_env("CUDA_CACHE_MAXSIZE");
     if (!user_max.empty()) limit = "limit CUDA_CACHE_MAXSIZE=" + user_max + " from the environment";
     else if (g_kc_max > 0) {
-        kc_setenv(L"CUDA_CACHE_MAXSIZE", std::to_wstring(g_kc_max));
+        kc_setenv("CUDA_CACHE_MAXSIZE", std::to_string(g_kc_max));
         limit = strf("limit %llu MB", (unsigned long long)(g_kc_max >> 20));
     } else limit = "driver's size limit";
     g_kc_dir = chosen;
     g_kc_desc = chosen + " (engine folder, " + limit + ")";
     if (!refused.empty()) g_kc_desc += "; not writable: " + refused;
-    const std::string dis = kc_env(L"CUDA_CACHE_DISABLE");
+    const std::string dis = kc_env("CUDA_CACHE_DISABLE");
     if (!dis.empty() && dis != "0") g_kc_desc += "; CUDA_CACHE_DISABLE=" + dis + " in the environment: the driver keeps nothing";
 }
 
 void init(const char* nvrtc_dll) {
     if (g_init) return;
     kc_apply();
-    HMODULE cu = LoadLibraryA("nvcuda.dll");
-    if (!cu) die("nvcuda.dll not found: an NVIDIA driver is required");
+    plat::LibHandle cu = plat::dl_open("nvcuda");
+    if (!cu) die("CUDA driver library not found: an NVIDIA driver is required");
     BIND(cu, cuInit); BIND(cu, cuDeviceGet); BIND(cu, cuDeviceGetName); BIND(cu, cuDeviceGetAttribute); BIND(cu, cuCtxCreate_v2);
     BIND(cu, cuMemGetInfo_v2); BIND(cu, cuModuleLoadDataEx); BIND(cu, cuModuleGetFunction); BIND(cu, cuMemAlloc_v2);
     BIND(cu, cuMemFree_v2); BIND(cu, cuMemAllocHost_v2); BIND(cu, cuMemFreeHost); BIND(cu, cuMemcpyHtoD_v2);
     BIND(cu, cuMemcpyDtoH_v2); BIND(cu, cuMemcpyDtoD_v2); BIND(cu, cuMemsetD8_v2); BIND(cu, cuLaunchKernel);
     BIND(cu, cuCtxSetCurrent); BIND(cu, cuCtxSynchronize); BIND(cu, cuGetErrorString);
     {   // additive, optional: a driver without them only makes the stream API die when it is used
-        auto opt = [&](const char* n, auto& fp) { fp = (std::remove_reference_t<decltype(fp)>)(void*)GetProcAddress(cu, n); return fp != nullptr; };
+        auto opt = [&](const char* n, auto& fp) { fp = (std::remove_reference_t<decltype(fp)>)plat::dl_sym(cu, n); return fp != nullptr; };
         bool ok = true;
         ok &= opt("cuStreamCreateWithPriority", cuStreamCreateWithPriority); ok &= opt("cuStreamDestroy_v2", cuStreamDestroy_v2);
         ok &= opt("cuStreamQuery", cuStreamQuery); ok &= opt("cuStreamSynchronize", cuStreamSynchronize);
@@ -241,39 +228,29 @@ void init(const char* nvrtc_dll) {
     }
 
     std::string path = (nvrtc_dll && *nvrtc_dll) ? nvrtc_dll : "";
+    if (path.empty()) path = plat::get_env("NC_NVRTC");
     if (path.empty()) {
-        const char* e = getenv("NC_NVRTC");
-        if (e) path = e;
-    }
-    if (path.empty()) {   // default: Linux /opt/cuda/lib64/libnvrtc.so or nvrtc64_*.dll next to exe
 #ifndef _WIN32
-        path = "/opt/cuda/lib64/libnvrtc.so";
+        path = "nvrtc";
 #else
-        char exe[MAX_PATH];
-        DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        std::string dir(exe, n);
-        size_t cut = dir.find_last_of("\\/");
-        if (cut != std::string::npos) dir.resize(cut);
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA((dir + "\\nvrtc64_*.dll").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                std::string name = fd.cFileName;
-                if (name.find(".alt.") == std::string::npos) { path = dir + "\\" + name; break; }
-            } while (FindNextFileA(h, &fd));
-            FindClose(h);
+        std::string dir = plat::executable_dir();
+        for (const plat::DirEntry& de : plat::list_dir(dir, "nvrtc64_*.dll")) {
+            if (!de.is_dir && de.name.find(".alt.") == std::string::npos) {
+                path = dir + "\\" + de.name;
+                break;
+            }
         }
 #endif
     }
     if (path.empty())
         die("NVRTC not found: put nvrtc64_*.dll (and nvrtc-builtins64_*.dll) next to the executable, or set NC_NVRTC to its full path");
-    {   // nvrtc loads nvrtc-builtins lazily at compile time: its directory must be on the DLL search path
+    {
         std::string dir = path;
         size_t cut = dir.find_last_of("\\/");
-        if (cut != std::string::npos) { dir.resize(cut); SetDllDirectoryA(dir.c_str()); }
+        if (cut != std::string::npos) { dir.resize(cut); plat::dl_add_search_dir(dir.c_str()); }
     }
-    HMODULE rt = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!rt) die("cannot load NVRTC from %s (error %lu)", path.c_str(), GetLastError());
+    plat::LibHandle rt = plat::dl_open(path.c_str());
+    if (!rt) die("cannot load NVRTC from %s (%s)", path.c_str(), plat::error_string(plat::last_error()).c_str());
     BIND(rt, nvrtcCreateProgram); BIND(rt, nvrtcCompileProgram); BIND(rt, nvrtcGetPTXSize); BIND(rt, nvrtcGetPTX);
     BIND(rt, nvrtcGetProgramLogSize); BIND(rt, nvrtcGetProgramLog); BIND(rt, nvrtcDestroyProgram);
 
@@ -307,7 +284,7 @@ size_t mem_free() { size_t f = 0, t = 0; CK(cuMemGetInfo_v2(&f, &t)); return f; 
 size_t mem_total() { return g_total; }
 
 std::string pci_bus_id() {
-    int(__stdcall* f)(char*, int, CUdevice) = (decltype(f))(void*)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuDeviceGetPCIBusId");
+    int(NC_STDCALL* f)(char*, int, CUdevice) = (decltype(f))plat::dl_sym(plat::dl_open("nvcuda"), "cuDeviceGetPCIBusId");
     char b[64] = "";
     return f && f(b, sizeof b, 0) == 0 ? b : "";
 }
@@ -320,11 +297,8 @@ static std::atomic<double> g_held_ms{0};
 u64 device_bytes() { return g_held_bytes.load(); }
 double device_alloc_ms() { return g_held_ms.load(); }
 static void held_add(size_t bytes) {
-    LARGE_INTEGER c, f;
-    QueryPerformanceCounter(&c);
-    QueryPerformanceFrequency(&f);
     g_held_bytes += bytes;
-    g_held_ms.store((double)c.QuadPart * (1e3 / (double)f.QuadPart));
+    g_held_ms.store(plat::monotonic_ms());
 }
 void device_note(long long bytes) { if (bytes >= 0) held_add((size_t)bytes); else g_held_bytes -= (u64)-bytes; }
 
@@ -393,47 +367,28 @@ void free_pinned(void* p) { graph_cut(); if (p) CK(cuMemFreeHost(p)); }
 // current directory is process-wide: compilations are serialised, and since one may run on a side thread while others open
 // files, relative paths are resolved from the folder the process was started in (pin_start_dir, src/load/json.h).
 static std::mutex g_compile_mu;
-static std::wstring g_compile_cwd;              // "" = not chosen yet
+static std::string g_compile_cwd;              // "" = not chosen yet
 static bool g_compile_cwd_done = false;
-static std::wstring compile_cwd() {
+static std::string compile_cwd() {
     if (g_compile_cwd_done) return g_compile_cwd;
     g_compile_cwd_done = true;
-    std::wstring d = kc_wide(g_kc_dir);
-    if (d.empty()) {
-        const std::string e = kc_env(L"CUDA_CACHE_PATH");
-        if (!e.empty() && e != "(long value)") d = kc_wide(e);
-    }
-    if (!d.empty()) {
-        const DWORD at = GetFileAttributesW(d.c_str());
-        if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) d.clear();
-    }
-    if (d.empty()) {
-        wchar_t buf[MAX_PATH * 4];
-        const DWORD n = GetModuleFileNameW(nullptr, buf, (DWORD)(sizeof buf / sizeof buf[0]));
-        if (n > 0 && n < sizeof buf / sizeof buf[0]) {
-            d.assign(buf, n);
-            const size_t k = d.find_last_of(L"\\/");
-            d = k == std::wstring::npos ? std::wstring() : d.substr(0, k);
-        }
-    }
+    std::string d = g_kc_dir;
+    if (d.empty()) d = kc_env("CUDA_CACHE_PATH");
+    if (!d.empty() && !plat::is_directory(d)) d.clear();
+    if (d.empty()) d = plat::executable_dir();
     g_compile_cwd = d;
     return d;
 }
 struct CompileCwd {                              // sets the fixed folder for one compilation, restores the earlier one
-    std::wstring old;
+    std::string old;
     bool set = false;
-    explicit CompileCwd(const std::wstring& dir) {
+    explicit CompileCwd(const std::string& dir) {
         if (dir.empty()) return;
-        const DWORD n = GetCurrentDirectoryW(0, nullptr);
-        if (n == 0) return;
-        old.assign((size_t)n, L'\0');
-        const DWORD m = GetCurrentDirectoryW(n, old.data());
-        if (m == 0 || m >= n) return;
-        old.resize(m);
-        if (_wcsicmp(old.c_str(), dir.c_str()) == 0) return;          // already there
-        set = SetCurrentDirectoryW(dir.c_str()) != 0;
+        old = plat::current_dir();
+        if (old.empty() || old == dir) return;
+        set = plat::set_current_dir(dir);
     }
-    ~CompileCwd() { if (set) SetCurrentDirectoryW(old.c_str()); }
+    ~CompileCwd() { if (set) plat::set_current_dir(old); }
     CompileCwd(const CompileCwd&) = delete;
     CompileCwd& operator=(const CompileCwd&) = delete;
 };
@@ -447,7 +402,7 @@ static thread_local double g_side_sec = 0;        // spent here by this thread: 
 void set_side_rule(SideRule r) { g_side_rule.store(r); }
 void side_wait() {
     if (!g_side) return;
-    while (g_side_rule.load() == SideRule::cached_only && g_side_sec > 2.0) Sleep(5);
+    while (g_side_rule.load() == SideRule::cached_only && g_side_sec > 2.0) plat::sleep_ms(5);
     if (g_side_rule.load() == SideRule::stop) throw SideStopped();
 }
 
@@ -612,14 +567,14 @@ struct CuMemAllocationProp {                                              // CUm
 };
 struct CuMemAccessDesc { CuMemLocation location; int flags; };            // CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 
-static CUresult(__stdcall* cuMemAddressReserve)(dptr*, size_t, size_t, dptr, unsigned long long) = nullptr;
-static CUresult(__stdcall* cuMemAddressFree)(dptr, size_t) = nullptr;
-static CUresult(__stdcall* cuMemCreate)(u64*, size_t, const CuMemAllocationProp*, unsigned long long) = nullptr;
-static CUresult(__stdcall* cuMemRelease)(u64) = nullptr;
-static CUresult(__stdcall* cuMemMap)(dptr, size_t, size_t, u64, unsigned long long) = nullptr;
-static CUresult(__stdcall* cuMemUnmap)(dptr, size_t) = nullptr;
-static CUresult(__stdcall* cuMemSetAccess)(dptr, size_t, const CuMemAccessDesc*, size_t) = nullptr;
-static CUresult(__stdcall* cuMemGetAllocationGranularity)(size_t*, const CuMemAllocationProp*, int) = nullptr;
+static CUresult(NC_STDCALL* cuMemAddressReserve)(dptr*, size_t, size_t, dptr, unsigned long long) = nullptr;
+static CUresult(NC_STDCALL* cuMemAddressFree)(dptr, size_t) = nullptr;
+static CUresult(NC_STDCALL* cuMemCreate)(u64*, size_t, const CuMemAllocationProp*, unsigned long long) = nullptr;
+static CUresult(NC_STDCALL* cuMemRelease)(u64) = nullptr;
+static CUresult(NC_STDCALL* cuMemMap)(dptr, size_t, size_t, u64, unsigned long long) = nullptr;
+static CUresult(NC_STDCALL* cuMemUnmap)(dptr, size_t) = nullptr;
+static CUresult(NC_STDCALL* cuMemSetAccess)(dptr, size_t, const CuMemAccessDesc*, size_t) = nullptr;
+static CUresult(NC_STDCALL* cuMemGetAllocationGranularity)(size_t*, const CuMemAllocationProp*, int) = nullptr;
 
 static int g_vmm = -1;              // -1 not probed, 0 unavailable, 1 available
 static size_t g_vmm_gran = 0;
@@ -633,8 +588,8 @@ static CuMemAllocationProp vmm_prop() {
     return p;
 }
 
-template <class T> static bool bind_opt(HMODULE h, const char* n, T& fp) {
-    fp = (T)(void*)GetProcAddress(h, n);
+template <class T> static bool bind_opt(plat::LibHandle h, const char* n, T& fp) {
+    fp = (T)plat::dl_sym(h, n);
     return fp != nullptr;
 }
 
@@ -642,7 +597,7 @@ bool vmm_available() {
     if (g_vmm >= 0) return g_vmm == 1;
     NC_CHECK(g_init, "gpu::init() not called");
     g_vmm = 0;
-    HMODULE cu = GetModuleHandleA("nvcuda.dll");
+    plat::LibHandle cu = plat::dl_open("nvcuda");
     if (!cu) return false;
     bool ok = bind_opt(cu, "cuMemAddressReserve", cuMemAddressReserve) && bind_opt(cu, "cuMemAddressFree", cuMemAddressFree) &&
               bind_opt(cu, "cuMemCreate", cuMemCreate) && bind_opt(cu, "cuMemRelease", cuMemRelease) &&

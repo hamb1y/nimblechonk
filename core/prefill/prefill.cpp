@@ -1,8 +1,4 @@
 // prefill.cpp — see prefill.h and docs/PREFILL-DESIGN.md.
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 #include "prefill.h"
 
 #include <algorithm>
@@ -14,6 +10,8 @@
 #include "kernels/gpu/mix11.h"
 #include "engine/engine.h"     // nc::route_topk: the engine's own routing function
 #include "pf_io.h"
+#include "platform/cpu.h"
+#include "platform/dl.h"
 
 namespace nc::prefill {
 
@@ -376,21 +374,19 @@ struct Prefill::Impl {
     std::thread iot;
     std::mutex rmu;
     std::condition_variable rcv;       // records were handed over
-    HANDLE kick = nullptr;             // auto-reset: something was queued, or became ready, or quit
     bool io_quit = false;
     std::unique_lock<std::mutex> rlock() { return iot.joinable() ? std::unique_lock<std::mutex>(rmu) : std::unique_lock<std::mutex>(); }
-    void io_kick() { if (kick) SetEvent(kick); }
+    void io_kick() { if (reader) reader->wake(); }
     void io_start() {
-        typedef int(__stdcall * Ctx)(void*);
-        const HMODULE dll = GetModuleHandleA("nvcuda.dll");
-        const Ctx get = dll ? (Ctx)(void*)GetProcAddress(dll, "cuCtxGetCurrent") : nullptr, set = dll ? (Ctx)(void*)GetProcAddress(dll, "cuCtxSetCurrent") : nullptr;
+        typedef int(NC_STDCALL * Ctx)(void*);
+        const plat::LibHandle dll = plat::dl_open("nvcuda");
+        const Ctx get = dll ? (Ctx)plat::dl_sym(dll, "cuCtxGetCurrent") : nullptr;
+        const Ctx set = dll ? (Ctx)plat::dl_sym(dll, "cuCtxSetCurrent") : nullptr;
         void* ctx = nullptr;
         if (!get || !set || get(&ctx) || !ctx) return;          // the pass's thread serves the reads itself
-        kick = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!kick) return;
         io_quit = false;
         iot = std::thread([this, set, ctx] {
-            nc_platform_unpin_thread();
+            plat::unpin_current_thread();
             if (set(ctx)) die("prefill: the I/O thread cannot use the CUDA context");
             std::unique_lock<std::mutex> lk(rmu);
             while (!io_quit) {
@@ -398,7 +394,7 @@ struct Prefill::Impl {
                 service_now();
                 if (handed != n0) rcv.notify_all();
                 lk.unlock();
-                reader->wait_any(20, kick);
+                reader->wait_any(20);
                 lk.lock();
             }
         });
@@ -409,7 +405,6 @@ struct Prefill::Impl {
             io_kick();
             iot.join();
         }
-        if (kick) { CloseHandle(kick); kick = nullptr; }
     }
     u64 handed = 0;
     void service_b() { if (!iot.joinable()) service_now(); }
@@ -518,7 +513,7 @@ struct Prefill::Impl {
         gpu::Event e = ev[(size_t)(q % N)];
         while (!gpu::event_done(e)) {
             service();
-            SwitchToThread();
+            plat::yield_thread();
         }
     }
     void pace_after() {
@@ -753,7 +748,7 @@ void Prefill::Impl::run(const Request& rq) {
             th.reserve((size_t)nw);
             for (int t = 1; t <= nw; ++t) {
                 th.emplace_back([this, t] {
-                    nc_platform_unpin_thread();
+                    plat::unpin_current_thread();
                     uint64_t my_gen = 0;
                     for (;;) {
                         std::function<void(int, int)> job;

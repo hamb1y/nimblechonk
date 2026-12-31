@@ -1,9 +1,6 @@
 // graph.cpp - see graph.h
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 #include "graph.h"
+#include "platform/dl.h"
 
 #include <memory>
 #include <mutex>
@@ -22,14 +19,14 @@ struct NodeParams {                                      // CUDA_KERNEL_NODE_PAR
     void* kern;
     void* ctx;
 };
-int(__stdcall* pCreate)(void**, unsigned) = nullptr;
-int(__stdcall* pAdd)(void**, void*, void* const*, size_t, const NodeParams*) = nullptr;
-int(__stdcall* pInst)(void**, void*, unsigned long long) = nullptr;
-int(__stdcall* pLaunch)(void*, void*) = nullptr;
-int(__stdcall* pSet)(void*, void*, const NodeParams*) = nullptr;
-int(__stdcall* pDestroy)(void*) = nullptr;
-int(__stdcall* pExDestroy)(void*) = nullptr;
-int(__stdcall* pParam)(void*, size_t, size_t*, size_t*) = nullptr;
+int(NC_STDCALL* pCreate)(void**, unsigned) = nullptr;
+int(NC_STDCALL* pAdd)(void**, void*, void* const*, size_t, const NodeParams*) = nullptr;
+int(NC_STDCALL* pInst)(void**, void*, unsigned long long) = nullptr;
+int(NC_STDCALL* pLaunch)(void*, void*) = nullptr;
+int(NC_STDCALL* pSet)(void*, void*, const NodeParams*) = nullptr;
+int(NC_STDCALL* pDestroy)(void*) = nullptr;
+int(NC_STDCALL* pExDestroy)(void*) = nullptr;
+int(NC_STDCALL* pParam)(void*, size_t, size_t*, size_t*) = nullptr;
 
 struct Held {
     Fn f;
@@ -84,9 +81,9 @@ Graph::~Graph() {
 bool ready_locked() {
     if (g_state >= 0) return g_state == 1;
     g_state = 0;
-    HMODULE cu = GetModuleHandleA("nvcuda.dll");
+    plat::LibHandle cu = plat::dl_open("nvcuda");
     if (!cu) { g_state = -1; return false; }
-    auto get = [&](const char* n, auto& p) { p = (std::remove_reference_t<decltype(p)>)(void*)GetProcAddress(cu, n); return p != nullptr; };
+    auto get = [&](const char* n, auto& p) { p = (std::remove_reference_t<decltype(p)>)plat::dl_sym(cu, n); return p != nullptr; };
     bool ok = get("cuGraphCreate", pCreate);
     ok &= get("cuGraphAddKernelNode_v2", pAdd);
     ok &= get("cuGraphInstantiateWithFlags", pInst);

@@ -6,9 +6,7 @@
 #include <map>
 #include <mutex>
 #include <tuple>
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform/dl.h"
 
 namespace nc::gpu {
 
@@ -1352,23 +1350,23 @@ extern "C" __global__ void __launch_bounds__((BM == 128) ? 256 : 128) gemm_tc(
 // ------------------------------------------------------------------------------------------------ driver attributes
 // cuda.h has no accessor for function attributes / occupancy; the driver is loaded by gpu::init(): ask it directly
 // (same approach as linear.cpp).
-FARPROC drv(const char* name) {
-    HMODULE h = GetModuleHandleA("nvcuda.dll");
-    if (!h) die("gemm: nvcuda.dll is not loaded (gpu::init() not called?)");
-    FARPROC p = GetProcAddress(h, name);
-    if (!p) die("gemm: %s not found in nvcuda.dll", name);
+void* drv(const char* name) {
+    plat::LibHandle h = plat::dl_open("nvcuda");
+    if (!h) die("gemm: CUDA driver is not loaded (gpu::init() not called?)");
+    void* p = plat::dl_sym(h, name);
+    if (!p) die("gemm: %s not found in CUDA driver", name);
     return p;
 }
 int func_attr(Fn f, int attr) {
-    typedef int(__stdcall * F)(int*, int, void*);
-    static F get = (F)(void*)drv("cuFuncGetAttribute");
+    typedef int(NC_STDCALL * F)(int*, int, void*);
+    static F get = (F)drv("cuFuncGetAttribute");
     int v = 0;
     if (int r = get(&v, attr, f)) die("gemm: cuFuncGetAttribute(%d) failed with CUDA error %d", attr, r);
     return v;
 }
 int occupancy(Fn f, int threads) {
-    typedef int(__stdcall * F)(int*, void*, int, size_t);
-    static F get = (F)(void*)drv("cuOccupancyMaxActiveBlocksPerMultiprocessor");
+    typedef int(NC_STDCALL * F)(int*, void*, int, size_t);
+    static F get = (F)drv("cuOccupancyMaxActiveBlocksPerMultiprocessor");
     int v = 0;
     if (int r = get(&v, f, threads, 0)) die("gemm: cuOccupancyMaxActiveBlocksPerMultiprocessor failed with CUDA error %d", r);
     return v;
@@ -1376,8 +1374,8 @@ int occupancy(Fn f, int threads) {
 int n_sm() {
     static int n = 0;
     if (!n) {
-        typedef int(__stdcall * DevGet)(int*, int);
-        typedef int(__stdcall * DevAttr)(int*, int, int);
+        typedef int(NC_STDCALL * DevGet)(int*, int);
+        typedef int(NC_STDCALL * DevAttr)(int*, int, int);
         int dev = 0, v = 0;
         if (((DevGet)(void*)drv("cuDeviceGet"))(&dev, 0) == 0 && ((DevAttr)(void*)drv("cuDeviceGetAttribute"))(&v, 16, dev) == 0 && v >= 1) n = v;
         else n = 70;
@@ -1451,8 +1449,8 @@ struct MhX { dptr X = 0; int ldx = 0, K = 0; long long m0 = 0, lt = 0; int M = 0
 u32 gemh_shared(int kind, int mg) { return (u32)(MH_BN * 1024 + 2 * mg * MH_NW * (MH_BN / 4) * 128 + (kind == K_FP8 ? MH_BN * 64 : 0)); }
 // more than 48 KB of shared memory per block needs the function attribute MAX_DYNAMIC_SHARED_SIZE_BYTES
 void set_shared(KFn& k, int sh) {
-    typedef int(__stdcall * SetA)(void*, int, int);
-    typedef int(__stdcall * Occ)(int*, void*, int, size_t);
+    typedef int(NC_STDCALL * SetA)(void*, int, int);
+    typedef int(NC_STDCALL * Occ)(int*, void*, int, size_t);
     int v = 0;
     if (((SetA)(void*)drv("cuFuncSetAttribute"))(k.f, 8, sh) ||
         ((Occ)(void*)drv("cuOccupancyMaxActiveBlocksPerMultiprocessor"))(&v, k.f, 32 * MH_NW, (size_t)sh)) v = 0;

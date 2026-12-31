@@ -1,13 +1,12 @@
-// json.cpp — recursive-descent JSON parser + small Win32 file helpers. See json.h for the behaviour contract.
+// json.cpp — recursive-descent JSON parser + small cross-platform file helpers. See json.h for the behaviour contract.
 #include "json.h"
 
 #include <algorithm>
 #include <charconv>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <shellapi.h>
+#include "platform/fs.h"
+#include "platform/io.h"
+#include "platform/platform.h"
 
 namespace nc {
 
@@ -402,115 +401,98 @@ Json Json::parse_file(const std::string& path) {
 }
 
 // ------------------------------------------------------------------------------------------------ files
-static std::wstring g_start_dir;            // written once, before there are other threads
+static std::string g_start_dir;            // written once, before there are other threads
 void pin_start_dir(bool on) {
     g_start_dir.clear();
-    const DWORD need = on ? GetCurrentDirectoryW(0, nullptr) : 0;
-    if (!need) return;
-    std::wstring d((size_t)need, L'\0');
-    const DWORD got = GetCurrentDirectoryW(need, d.data());
-    if (got == 0 || got >= need) return;
-    d.resize((size_t)got);
-    if (d.back() != L'\\') d += L'\\';
-    g_start_dir = d;
-}
-// a relative path (backslashes) from the start folder on
-static std::wstring from_start(const std::wstring& w) {
-    if (g_start_dir.empty() || w.empty() || (w.size() > 1 && (w[1] == L':' || (w[0] == L'\\' && w[1] == L'\\')))) return w;
-    wchar_t dev[16];                        // NUL, CON, ...
-    const DWORD n = GetFullPathNameW(w.c_str(), 16, dev, nullptr);
-    if (n > 0 && n < 16 && !wcsncmp(dev, L"\\\\.\\", 4)) return w;
-    if (w[0] == L'\\') return g_start_dir[1] == L':' ? g_start_dir.substr(0, 2) + w : w;
-    return g_start_dir + w;
-}
-static std::string utf8_of(const wchar_t* w, int n) {
-    std::string s((size_t)n * 3, '\0');
-    s.resize(n ? (size_t)WideCharToMultiByte(CP_UTF8, 0, w, n, s.data(), (int)s.size(), nullptr, nullptr) : 0);
-    return s;
+    if (!on) return;
+    std::string d = plat::current_dir();
+    if (d.empty()) return;
+    if (d.back() != '/' && d.back() != '\\') d.push_back('/');
+    g_start_dir = std::move(d);
 }
 std::string env_utf8(const char* name) {
-    const std::wstring key(name, name + strlen(name));
-    std::wstring v(256, L'\0');
-    for (;;) {
-        const DWORD n = GetEnvironmentVariableW(key.c_str(), v.data(), (DWORD)v.size());
-        if (n < v.size()) return utf8_of(v.data(), (int)n);
-        v.resize(n);
-    }
+    return plat::get_env(name);
 }
 std::vector<std::string> args_utf8() {
-    int n = 0;
-    wchar_t** w = CommandLineToArgvW(GetCommandLineW(), &n);
-    if (!w) die("CommandLineToArgvW failed");
-    std::vector<std::string> v;
-    for (int i = 1; i < n; i++) v.push_back(utf8_of(w[i], (int)wcslen(w[i])));
-    LocalFree(w);
-    return v;
+    return plat::process_args();
 }
 std::string full_path(const std::string& utf8_path) {
-    const std::wstring w = widen_path(utf8_path);
-    wchar_t b[4096];
-    const DWORD n = w.empty() || w.compare(0, 4, L"\\\\?\\") == 0 ? 0 : GetFullPathNameW(w.c_str(), 4096, b, nullptr);
-    if (n == 0 || n >= 4096) return utf8_path;
-    return utf8_of(b, (int)n);
+    if (utf8_path.empty()) return utf8_path;
+    std::string p = utf8_path;
+    if (!g_start_dir.empty() && p[0] != '/' && p[0] != '\\' && !(p.size() > 1 && p[1] == ':')) {
+        p = g_start_dir + p;
+    }
+    return plat::full_path(p);
 }
 
 std::wstring widen_path(const std::string& utf8_path) {
     std::wstring w;
-    if (!utf8_path.empty()) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, utf8_path.data(), (int)utf8_path.size(), nullptr, 0);
-        if (n <= 0) die("invalid UTF-8 in path %s", utf8_path.c_str());
-        w.resize((size_t)n);
-        MultiByteToWideChar(CP_UTF8, 0, utf8_path.data(), (int)utf8_path.size(), w.data(), n);
+    w.reserve(utf8_path.size());
+    const size_t n = utf8_path.size();
+    for (size_t i = 0; i < n;) {
+        uint8_t c = static_cast<uint8_t>(utf8_path[i]);
+        uint32_t cp = 0;
+        if (c < 0x80) { cp = c; i += 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+            cp = ((c & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8_path[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            cp = ((c & 0x0Fu) << 12) | ((static_cast<uint8_t>(utf8_path[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(utf8_path[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+            cp = ((c & 0x07u) << 18) | ((static_cast<uint8_t>(utf8_path[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(utf8_path[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(utf8_path[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            cp = c;
+            i += 1;
+        }
+        w.push_back(static_cast<wchar_t>(cp));
     }
 #ifndef _WIN32
-    for (auto& c : w)
-        if (c == L'\\') c = L'/';
-    return w;
+    for (auto& ch : w) if (ch == L'\\') ch = L'/';
 #else
-    for (auto& c : w)
-        if (c == L'/') c = L'\\';
-    bool prefixed = w.size() >= 4 && w[0] == L'\\' && w[1] == L'\\' && (w[2] == L'?' || w[2] == L'.') && w[3] == L'\\';
-    if (prefixed || w.empty()) return w;
-    w = from_start(w);
-    // Long paths. Without a prefix Win32 refuses paths of MAX_PATH (260; 248 for directories) or more characters; the
-    // \\?\ prefix lifts that limit but also switches OFF every normalisation ("." and ".." segments, doubled
-    // separators, relative paths), so the prefix may only be put in front of the fully resolved absolute path.
-    // What counts is the length of the RESOLVED path: a relative path can be long once the current directory is
-    // prepended, and a long spelling with "." segments can resolve to a short one.
-    DWORD need = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);        // accepts inputs longer than MAX_PATH
-    if (need == 0) return w;
-    std::wstring full((size_t)need, L'\0');
-    DWORD got = GetFullPathNameW(w.c_str(), need, full.data(), nullptr);
-    if (got == 0 || got >= need) return w;
-    full.resize((size_t)got);
-    if (full.size() < 248) return w.size() < 248 ? w : full;              // short once resolved: no prefix needed
-    if (full.size() >= 2 && full[0] == L'\\' && full[1] == L'\\') return L"\\\\?\\UNC\\" + full.substr(2);   // \\server\share\...
-    return L"\\\\?\\" + full;
+    for (auto& ch : w) if (ch == L'/') ch = L'\\';
 #endif
+    return w;
 }
 
 bool file_exists(const std::string& path) {
-    DWORD a = GetFileAttributesW(widen_path(path).c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+    return plat::is_regular_file(path);
 }
 
 bool read_file(const std::string& path, std::vector<char>& out) {
-    HANDLE h = CreateFileW(widen_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz)) die("cannot get the size of %s (error %lu)", path.c_str(), GetLastError());
-    if ((u64)sz.QuadPart > ((u64)1 << 31)) die("%s is too large to read whole (%lld bytes)", path.c_str(), sz.QuadPart);
-    std::vector<char> buf((size_t)sz.QuadPart);
+    uint32_t err = 0;
+    plat::FileHandle h = plat::open_file(path, plat::OPEN_READ | plat::OPEN_EXISTING | plat::OPEN_SEQUENTIAL, nullptr, &err);
+    if (!h) return false;
+    uint64_t sz = 0;
+    if (!plat::file_size(h, &sz)) {
+        plat::close_file(h);
+        die("cannot get the size of %s (%s)", path.c_str(), plat::error_string(plat::last_error()).c_str());
+    }
+    if (sz > ((u64)1 << 31)) {
+        plat::close_file(h);
+        die("%s is too large to read whole (%llu bytes)", path.c_str(), (unsigned long long)sz);
+    }
+    std::vector<char> buf((size_t)sz);
     size_t done = 0;
     while (done < buf.size()) {
-        DWORD want = (DWORD)std::min<size_t>(buf.size() - done, (size_t)1 << 26), got = 0;
-        if (!ReadFile(h, buf.data() + done, want, &got, nullptr))
-            die("read error in %s at offset %zu (error %lu)", path.c_str(), done, GetLastError());
-        if (got == 0) die("unexpected end of file in %s at offset %zu", path.c_str(), done);
+        uint32_t want = (uint32_t)std::min<size_t>(buf.size() - done, (size_t)1 << 26);
+        uint32_t got = 0;
+        plat::IoStatus st = plat::read_sync(h, buf.data() + done, want, &got, &err);
+        if (st == plat::IoStatus::Error) {
+            plat::close_file(h);
+            die("read error in %s at offset %zu (%s)", path.c_str(), done, plat::error_string(err).c_str());
+        }
+        if (got == 0) {
+            plat::close_file(h);
+            die("unexpected end of file in %s at offset %zu", path.c_str(), done);
+        }
         done += got;
     }
-    CloseHandle(h);
+    plat::close_file(h);
     out.swap(buf);
     return true;
 }

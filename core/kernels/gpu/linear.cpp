@@ -4,9 +4,7 @@
 #include <algorithm>
 #include <map>
 #include <thread>
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform/dl.h"
 
 namespace nc::gpu {
 
@@ -1035,13 +1033,13 @@ extern "C" __global__ void __launch_bounds__(NW * 32) fcol(const unsigned char* 
 // Attribute 0 = CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK ("beyond which a launch of the function would fail": it
 // accounts for the registers the compiled kernel uses), 4 = CU_FUNC_ATTRIBUTE_NUM_REGS.
 int func_attr(Fn f, int attr) {
-    typedef int(__stdcall* GetAttr)(int*, int, void*);
+    typedef int(NC_STDCALL* GetAttr)(int*, int, void*);
     static GetAttr get = nullptr;
     if (!get) {
-        HMODULE h = GetModuleHandleA("nvcuda.dll");
-        if (!h) die("linear: nvcuda.dll is not loaded (gpu::init() not called?)");
-        get = (GetAttr)(void*)GetProcAddress(h, "cuFuncGetAttribute");
-        if (!get) die("linear: cuFuncGetAttribute not found in nvcuda.dll");
+        plat::LibHandle h = plat::dl_open("nvcuda");
+        if (!h) die("linear: CUDA driver is not loaded (gpu::init() not called?)");
+        get = (GetAttr)plat::dl_sym(h, "cuFuncGetAttribute");
+        if (!get) die("linear: cuFuncGetAttribute not found in CUDA driver");
     }
     int v = 0;
     const int r = get(&v, attr, f);
@@ -1065,11 +1063,11 @@ const DevInfo& dev_info() {
     static bool done = false;
     if (!done) {
         done = true;
-        typedef int(__stdcall* DevGet)(int*, int);
-        typedef int(__stdcall* DevAttr)(int*, int, int);
-        HMODULE h = GetModuleHandleA("nvcuda.dll");
-        DevGet dg = h ? (DevGet)(void*)GetProcAddress(h, "cuDeviceGet") : nullptr;
-        DevAttr da = h ? (DevAttr)(void*)GetProcAddress(h, "cuDeviceGetAttribute") : nullptr;
+        typedef int(NC_STDCALL* DevGet)(int*, int);
+        typedef int(NC_STDCALL* DevAttr)(int*, int, int);
+        plat::LibHandle h = plat::dl_open("nvcuda");
+        DevGet dg = h ? (DevGet)plat::dl_sym(h, "cuDeviceGet") : nullptr;
+        DevAttr da = h ? (DevAttr)plat::dl_sym(h, "cuDeviceGetAttribute") : nullptr;
         int dev = 0, v = 0;
         if (dg && da && dg(&dev, 0) == 0) {      // device 0, as gpu::init()
             if (da(&v, 16 /*CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT*/, dev) == 0 && v >= 1 && v <= 4096) d.n_sm = v;

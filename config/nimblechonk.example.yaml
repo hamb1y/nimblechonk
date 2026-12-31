@@ -28,11 +28,11 @@ core:
   dense_fp8: true              # MXFP8 fallback for GDP weights when gdp_nvfp4 is false
   gdp_nvfp4: true              # RHT-128 NVFP4 GDP wqkvg + MXFP8 wo (100% Top-1, 0.00034 med KLD, +850 MiB VRAM!)
   head_q6: false               # Optional RHT-64 6-bit lm_head (99.61% Top-1, +720 MiB VRAM; great for 12 GB GPUs)
-  head_fp8: false              # Optional MXFP8 lm_head independent of dflash2
+  head_fp8: false              # Optional MXFP8 lm_head
   fuse_db: true
   head2: true                  # Two-pass certified output head (lossless BF16, fastest warm decode)
   draft_head: true             # Certified 2-bit speculative output head
-  mtp_spec: true               # Built-in MTP B=2 speculation (auto-disabled if dflash2.enabled)
+  mtp_spec: true               # Built-in MTP B=2 speculation
   mtp_experts: 192             # Hot MTP routed experts in VRAM (64..512)
   mtp_bits: 2                  # MTP expert precision (2 or 4 bits)
   ffn1: true                   # Single-launch sparse-column FFN
@@ -69,21 +69,9 @@ tiering:
   topics: "auto"             # auto | off | PATH
   topics_any_ident: true     # Allow base routing topics on abliterated/fine-tuned checkpoints
   route_map: "auto"          # auto | off | PATH
-  expfile: "auto"            # auto | off | PATH
   expfile2: "auto"           # auto | off | PATH
   usage_path: "data/usage.bin"
   kernel_cache: "data/kernel-cache"
-
-dflash2:
-  enabled: false             # Optional DFlash2 multi-token drafter (0.92 ms Q8 draft; toggle via --dflash DIR)
-  model_dir: "~/models/dflash2-nano"
-  quant: "q4"                # q4 | fp8 | bf16
-  verify_k: 4                # 2..8 tokens verified per target pass
-  draft_block: 4             # 4 | 8 | 16
-  tap_mode: 0                # 0..3
-  miss_gate: 2.5             # Auto-bypass when rolling SSD misses/tok > miss_gate (0 = off)
-  use_selector: true
-  selector_top_k: 16
 
 radix:
   enabled: true

@@ -15,7 +15,6 @@
 #include "kernels/cpu/cpuexp.h"
 #include "load/ckpt.h"
 #include "radix/radix_cache.h"
-#include "spec/dflash2.h"
 #include "spec/draftgen.h"
 #include "spec/mtpdraft.h"
 #include "tier/tier.h"
@@ -54,8 +53,6 @@ struct Runtime {
     bool use_gpu_sample = true;
     MtpSpec mtp_spec;
     MtpPolicy mtp_policy;
-    std::unique_ptr<DFlash2Gen> dflash;
-    DFlash2Config dflash_cfg;
     std::unique_ptr<vision::VisionEncoder> vision;
     struct VisionCacheEntry {
         u64 hash = 0;

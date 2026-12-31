@@ -1,5 +1,6 @@
 // tekken.cpp — see tekken.h. Spec: docs/spec/07-tokenizer-and-chat-template.md.
 #include "tekken.h"
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -808,16 +809,7 @@ const u32 NONE = 0xFFFFFFFFu;
 // ====================================================================================================== load
 // fopen for a path that may be UTF-8 (converted to UTF-16) or in the ANSI code page (used as is when it is not UTF-8)
 static FILE* open_read(const std::string& path) {
-    std::wstring w;
-    const u8* p = (const u8*)path.data();
-    for (size_t i = 0; i < path.size();) {
-        u32 cp; int len;
-        if (utf8_next(p + i, path.size() - i, &cp, &len) != Utf8::OK) return fopen(path.c_str(), "rb");
-        if (cp >= 0x10000) { cp -= 0x10000; w.push_back((wchar_t)(0xD800 + (cp >> 10))); w.push_back((wchar_t)(0xDC00 + (cp & 0x3FF))); }
-        else w.push_back((wchar_t)cp);
-        i += (size_t)len;
-    }
-    return _wfopen(w.c_str(), L"rb");
+    return plat::fopen_utf8(path, "rb");
 }
 
 Tekken Tekken::load(const std::string& path, const TekkenOptions& opt) {

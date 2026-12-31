@@ -20,13 +20,11 @@
 #include <thread>
 #include <vector>
 
-#include "expfile/expfile.h"
 #include "expfile/expfile2.h"
 #include "kernels/cpu/compact.h"
 #include "kernels/cpu/expert_kernel.h"
 
 using namespace nc;
-namespace xf = nc::expfile;
 namespace x2 = nc::expfile2;
 using u8 = uint8_t;
 using u16 = uint16_t;
@@ -84,7 +82,7 @@ static EncodedRec encode_one(u32 g, const u8* can) {
     er.bytes.resize(wl);
     er.len = (u32)len;
     er.n_live = (u32)info.n_live;
-    er.hash = xf::xxh64(er.bytes.data(), len);
+    er.hash = x2::xxh64(er.bytes.data(), len);
     return er;
 }
 
@@ -210,7 +208,7 @@ int main(int argc, char** argv) {
             }
             seen[g] = 1;
             if (g == 0 || g == n_exp / 2 || g == n_exp - 1) {
-                content_hash ^= xf::xxh64(b_can[(size_t)n].data(), cx::RAW_BYTES) * 0x9E3779B97F4A7C15ull;
+                content_hash ^= x2::xxh64(b_can[(size_t)n].data(), cx::RAW_BYTES) * 0x9E3779B97F4A7C15ull;
             }
             b_ids[(size_t)n] = g;
             n++;
@@ -315,7 +313,7 @@ int main(int argc, char** argv) {
         H.class_count[sc]++;
         T[i].check = x2::entry_check(T[i]);
     }
-    H.table_hash = xf::xxh64(T, n_rec * x2::ENTRY_BYTES);
+    H.table_hash = x2::xxh64(T, n_rec * x2::ENTRY_BYTES);
     snprintf(H.tool, sizeof(H.tool), "ncx_stream_pack 1 / compact layout 1");
     H.header_hash = x2::header_hash(H);
 
@@ -360,7 +358,7 @@ int main(int argc, char** argv) {
     const u64 vtbytes = n_rec * x2::ENTRY_BYTES;
     std::vector<x2::Entry> vtab((size_t)n_rec);
     if (!pread_exact(vfp, vd.table_offset, vtab.data(), (size_t)vtbytes) ||
-        xf::xxh64(vtab.data(), (size_t)vtbytes) != vd.table_hash) {
+        x2::xxh64(vtab.data(), (size_t)vtbytes) != vd.table_hash) {
         fprintf(stderr, "ncx_stream_pack: self-verification FAILED: table checksum mismatch\n");
         fclose(vfp);
         return 1;
@@ -403,7 +401,7 @@ int main(int argc, char** argv) {
         const size_t nb = (size_t)x2::round_sector(e.length);
         std::string why;
         if (!pread_exact(vfp, e.offset, vbuf.data(), nb) ||
-            xf::xxh64(vbuf.data(), e.length) != e.hash ||
+            x2::xxh64(vbuf.data(), e.length) != e.hash ||
             !cx::validate(vbuf.data(), e.length, &why)) {
             fprintf(stderr, "ncx_stream_pack: self-verification FAILED at record %llu: %s\n",
                     (unsigned long long)g, why.c_str());

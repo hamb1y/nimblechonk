@@ -103,10 +103,10 @@ class ExpertReader {
     // Hands every completed record to on_record, recycles buffers whose records are all done, issues new requests.
     // Non-blocking. Returns true when nothing is queued or in flight.
     bool service_jobs(const OnRecord& on_record, const Done& done, const Ready& ready = nullptr);
-    // Blocks at most `ms` milliseconds until a request in flight completes (returns at once when none is in flight).
-    // extra: one more event (HANDLE) that ends the wait. While a buffer waits for its copies, or when nothing is in flight
-    // and extra is given, the wait lasts at most about 0.2 ms / until extra.
-    void wait_any(int ms, void* extra = nullptr);
+    // Blocks at most `ms` milliseconds until a request in flight completes or wake() is called.
+    void wait_any(int ms);
+    // Wakes a thread blocked inside wait_any().
+    void wake();
 
     // ---- single set (schedule 0; job 0)
     // Queues the records `ids` (expert ids, any order, distinct) of MoE ordinal moe_ord. A previous set must be done.

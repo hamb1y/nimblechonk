@@ -1,34 +1,28 @@
-// program_dir.h - the folder of the running program, and the folder that holds its nc.toml and data\ (header only).
-//
-// One rule for everybody who needs it: `nc config show`, the tools and nc serve must name the same data folder.
+// program_dir.h — executable directory and repository/install root helpers (header-only).
 #pragma once
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
 
-#include <cwchar>
+#include <algorithm>
+#include <cctype>
 #include <string>
+
+#include "platform/fs.h"
 
 namespace nc {
 
-inline std::wstring program_dir() {
-    std::wstring w(32768, L'\0');                    // the longest path Windows knows
-    w.resize(GetModuleFileNameW(nullptr, w.data(), (DWORD)w.size()));
-    const size_t cut = w.find_last_of(L"\\/");
-    if (cut != std::wstring::npos) w.resize(cut);
-    return w;
+inline std::string program_dir_utf8() {
+    return plat::executable_dir();
 }
 
-// The folder of the program, or its parent when that folder is named "build" (a build from the sources).
-inline std::wstring program_root() {
-    std::wstring w = program_dir();
-    const size_t cut = w.find_last_of(L"\\/");
-    if (cut != std::wstring::npos && _wcsicmp(w.c_str() + cut + 1, L"build") == 0) w.resize(cut);
-    return w;
+// The folder of the program, or its parent when that folder is named "build" (a build from source).
+inline std::string program_root_utf8() {
+    std::string d = program_dir_utf8();
+    const size_t cut = d.find_last_of("\\/");
+    if (cut != std::string::npos) {
+        std::string tail = d.substr(cut + 1);
+        for (char& c : tail) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (tail == "build") d.resize(cut);
+    }
+    return d;
 }
 
 } // namespace nc

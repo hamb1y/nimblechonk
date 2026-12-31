@@ -25,7 +25,7 @@
 #include <thread>
 #include <vector>
 
-#include "load/json.h"      // widen_path
+#include "platform/fs.h"
 #include "engine/provider.h"
 #include "tier.h"
 
@@ -264,16 +264,13 @@ class TierProvider : public ExpertProvider {
                  (unsigned long long)pairs, (double)s.hits_vram * d, (double)s.hits_ram * d, (double)s.misses * d,
                  (unsigned long long)s.misses, s.misses ? s.ms_io / (double)s.misses : 0.0, s.misses ? s.ms_convert / (double)s.misses : 0.0,
                  (unsigned long long)s.evictions, (unsigned long long)s.promotions, s.ms_eval, s.ms_wait, s.ms_rebalance);
-        // the source of the reads, and the misses that were alone on the SSD
-        line += strf("\nSSD reads: expert file %s; %llu reads from the file (misses, prefetches, fills), %llu re-read from the shards after a "
-                     "failed file read; %llu records verified (%.1f ms); %llu steps with misses, %llu misses alone in flight (%.3f ms read each), "
-                     "%llu read in pieces",
-                     t_.expfile_active() ? "in use" : "not in use", (unsigned long long)s.xf_reads, (unsigned long long)s.xf_fallbacks,
-                     (unsigned long long)s.xf_verified, s.ms_xf_verify, (unsigned long long)s.miss_steps, (unsigned long long)s.misses_alone,
+        // SSD miss & split-read stats
+        line += strf("\nSSD reads: %llu steps with misses, %llu misses alone in flight (%.3f ms read each), %llu read in pieces",
+                     (unsigned long long)s.miss_steps, (unsigned long long)s.misses_alone,
                      s.misses_alone ? s.ms_io_alone / (double)s.misses_alone : 0.0, (unsigned long long)s.split_reads);
         if (t_.compact_arena())
             line += strf("\ncompact arena: %d records in slots of %zu bytes; compact file %s; %llu reads from it (misses, prefetches, fills), %llu re-read "
-                         "from the version-1 file or the shards after a failed read; %llu records checked (%.1f ms); %llu records encoded (%.3f ms "
+                         "from the shards after a failed read; %llu records checked (%.1f ms); %llu records encoded (%.3f ms "
                          "each), %llu expanded (%.3f ms each)", t_.n_ram_slots(), t_.ram_stride(), t_.expfile2_active() ? "in use" : "not in use",
                          (unsigned long long)s.xf2_reads, (unsigned long long)s.xf2_fallbacks, (unsigned long long)s.xf2_checked, s.ms_xf2_check,
                          (unsigned long long)s.cx_encodes, s.cx_encodes ? s.ms_cx_encode / (double)s.cx_encodes : 0.0, (unsigned long long)s.cx_expands,
@@ -505,7 +502,7 @@ class TierProvider : public ExpertProvider {
 
   private:
     void write_heat_snapshot(int n) const {
-        FILE* f = _wfopen(widen_path(o_.heat_snapshot).c_str(), L"wb");
+        FILE* f = plat::fopen_utf8(o_.heat_snapshot, "wb");
         if (!f) die("cannot write the heat snapshot %s", o_.heat_snapshot.c_str());
         fprintf(f, "CHS1 %d %d %d %d %.17g\n", n, t_.n_managed(), t_.n_vram_slots(), t_.n_ram_slots(), t_.half_life_tokens());
         for (int g = 0; g < t_.n_managed(); g++) {

@@ -40,7 +40,7 @@ struct NimbleConfig {
         bool dense_fp8 = true;            // Quantize BF16 GDP dense matrices to MXFP8 E4M3 (+1.06 GB VRAM -> +320 hot MXFP4 experts)
         bool gdp_nvfp4 = true;            // Quantize GDP wqkvg to RHT-128 NVFP4 (4.5 bpw, wo kept MXFP8): 100% Top-1, +850 MiB VRAM!
         bool head_q6 = false;             // Quantize lm_head to RHT-64 6-bit (6.5 bpw, 99.61% Top-1, saves ~720 MiB vs head2+draft)
-        bool head_fp8 = false;            // Quantize lm_head to MXFP8 independently of dflash_taps
+        bool head_fp8 = false;            // Quantize lm_head to MXFP8
         bool fuse_db = true;
         bool head2 = true;                // Two-pass certified output head
         bool draft_head = true;           // Certified 2-bit speculative output head
@@ -58,7 +58,7 @@ struct NimbleConfig {
         int ingest_min_tokens = 150;
         double ingest_keep_ram_gb = 3.0;
         bool gpu_sample = true;
-        bool mtp_spec = true;             // Built-in MTP B=2 speculation (200+ tok/s warm decode; auto-disabled if dflash2.enabled)
+        bool mtp_spec = true;             // Built-in MTP B=2 speculation (200+ tok/s warm decode)
         int mtp_experts = 192;            // Hot MTP routed experts in VRAM (64..512; 192 maximizes trunk VRAM & warm tok/s)
         int mtp_bits = 2;                 // MTP expert precision (2 or 4 bits)
         int slab_chunk = 32;
@@ -91,25 +91,11 @@ struct NimbleConfig {
         std::string topics = "auto";      // auto | off | PATH
         bool topics_any_ident = true;     // Allow base routing topics on abliterated/fine-tuned ckpts
         std::string route_map = "auto";   // auto | off | PATH
-        std::string expfile = "auto";     // auto | off | PATH
         std::string expfile2 = "auto";    // auto | off | PATH
         std::string usage_path = "data/usage.bin";
         std::string kernel_cache = "data/kernel-cache";
         int warm_guess = 6;
     } tiering;
-
-    // [dflash2]
-    struct {
-        bool enabled = false;
-        std::string model_dir = "~/models/dflash2-nano";
-        std::string quant = "q4";         // q4 | fp8 | bf16
-        int verify_k = 4;                 // 2..8 tokens verified per target pass
-        int draft_block = 4;              // 4 | 8 | 16
-        int tap_mode = 0;                 // 0..3
-        double miss_gate = 2.5;           // Auto-bypass when rolling SSD misses/tok > miss_gate (0 = off)
-        bool use_selector = true;
-        int selector_top_k = 16;
-    } dflash2;
 
     // [radix]
     struct {

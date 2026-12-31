@@ -15,7 +15,8 @@
 #include "canon.h"
 #include "common/cpudispatch.h"
 
-#include <windows.h>
+#include "platform/cpu.h"
+#include "platform/mem.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -139,26 +140,17 @@ static void quantise_x_p2(const float* x, XDigits& q) {
 struct alignas(64) PadAtomicI32 { std::atomic<int32_t> v{0}; char pad[60]; };
 struct alignas(64) PadAtomicU64 { std::atomic<uint64_t> v{0}; char pad[56]; };
 
-int64_t qpc_now() { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }
+int64_t qpc_now() { return nc::plat::monotonic_ns(); }
 
-// first logical CPU of every physical core, then the SMT siblings (processor group 0 only)
-std::vector<DWORD_PTR> core_masks(int& physical_cores) {
-    std::vector<DWORD_PTR> first, second;
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    std::vector<char> buf(len ? len : 1);
-    if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len)) {
-        for (DWORD off = 0; off < len;) {
-            auto* p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
-            if (p->Relationship == RelationProcessorCore && p->Processor.GroupMask[0].Group == 0) {
-                const DWORD_PTR m = p->Processor.GroupMask[0].Mask;
-                const DWORD_PTR lo = m & (~m + 1);
-                if (lo) first.push_back(lo);
-                const DWORD_PTR rest = m & ~lo;
-                if (rest) second.push_back(rest & (~rest + 1));
-            }
-            off += p->Size;
-        }
+// first logical CPU of every physical core, then the SMT siblings
+std::vector<uint64_t> core_masks(int& physical_cores) {
+    std::vector<uint64_t> first, second;
+    for (const nc::plat::CpuCoreInfo& c : nc::plat::query_cpu_cores()) {
+        const uint64_t m = c.logical_mask;
+        const uint64_t lo = m & (~m + 1);
+        if (lo) first.push_back(lo);
+        const uint64_t rest = m & ~lo;
+        if (rest) second.push_back(rest & (~rest + 1));
     }
     if (first.empty()) first.push_back(1);
     physical_cores = (int)first.size();
@@ -168,41 +160,32 @@ std::vector<DWORD_PTR> core_masks(int& physical_cores) {
 
 // ---- placement from the process affinity mask (Pool::Options::leave_first_core)
 struct UsableCore {
-    DWORD_PTR first = 0;    // the lowest logical CPU of the core that the process may use
-    DWORD_PTR rest = 0;     // its other allowed logical CPUs (SMT siblings)
-    int eff = 0;            // EfficiencyClass (higher = more performant; 0 everywhere on a homogeneous processor)
+    uint64_t first = 0;    // the lowest logical CPU of the core that the process may use
+    uint64_t rest = 0;     // its other allowed logical CPUs (SMT siblings)
+    int eff = 0;           // EfficiencyClass (higher = more performant; 0 everywhere on a homogeneous processor)
 };
-static inline DWORD_PTR low_bit(DWORD_PTR m) { return m & (~m + 1); }
-static int bit_index(DWORD_PTR m) { int i = 0; while (m > 1) { m >>= 1; i++; } return i; }
+static inline uint64_t low_bit(uint64_t m) { return m & (~m + 1); }
+static int bit_index(uint64_t m) { int i = 0; while (m > 1) { m >>= 1; i++; } return i; }
 
-// Physical cores of processor group 0 that have at least one logical CPU in `allowed`, in the system's order.
-static std::vector<UsableCore> usable_cores(DWORD_PTR allowed) {
+// Physical cores that have at least one logical CPU in `allowed`, in the system's order.
+static std::vector<UsableCore> usable_cores(uint64_t allowed) {
     std::vector<UsableCore> cores;
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    std::vector<char> buf(len ? len : 1);
-    if (len && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len)) {
-        for (DWORD off = 0; off < len;) {
-            auto* p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
-            if (p->Relationship == RelationProcessorCore && p->Processor.GroupMask[0].Group == 0) {
-                const DWORD_PTR m = p->Processor.GroupMask[0].Mask & allowed;
-                if (m) {
-                    UsableCore c;
-                    c.first = low_bit(m);
-                    c.rest = m & ~c.first;
-                    c.eff = (int)p->Processor.EfficiencyClass;
-                    cores.push_back(c);
-                }
-            }
-            off += p->Size;
+    for (const nc::plat::CpuCoreInfo& info : nc::plat::query_cpu_cores()) {
+        const uint64_t m = info.logical_mask & allowed;
+        if (m) {
+            UsableCore c;
+            c.first = low_bit(m);
+            c.rest = m & ~c.first;
+            c.eff = (int)info.efficiency_class;
+            cores.push_back(c);
         }
     }
     if (cores.empty())                       // topology unavailable: every allowed logical CPU counts as a core
-        for (DWORD_PTR m = allowed; m; m &= m - 1) { UsableCore c; c.first = low_bit(m); cores.push_back(c); }
+        for (uint64_t m = allowed; m; m &= m - 1) { UsableCore c; c.first = low_bit(m); cores.push_back(c); }
     return cores;
 }
 
-static std::string cpu_list(const std::vector<DWORD_PTR>& v) {
+static std::string cpu_list(const std::vector<uint64_t>& v) {
     std::string s;
     for (size_t i = 0; i < v.size(); i++) { if (i) s += ","; s += std::to_string(bit_index(v[i])); }
     return s;
@@ -264,14 +247,14 @@ struct Pool::Impl {
     int nthreads = 1;
     Worker* workers = nullptr;
     std::vector<std::thread> threads;
-    std::vector<DWORD_PTR> masks;
-    std::vector<DWORD_PTR> tmask;  // [nthreads] the logical CPU of every worker (tmask[0] = the caller's)
+    std::vector<uint64_t> masks;
+    std::vector<uint64_t> tmask;   // [nthreads] the logical CPU of every worker (tmask[0] = the caller's)
     std::string where;             // Pool::placement()
-    HANDLE sem = nullptr;
-    int64_t spin_ticks = 0;
+    nc::plat::Semaphore sem{0};
+    int64_t spin_ns = 0;
     bool pin = true, hybrid = false;
-    DWORD caller_tid = 0;
-    DWORD_PTR caller_old_mask = 0;
+    uint64_t caller_tid = 0;
+    uint64_t caller_old_mask = 0;
 
     void run_tasks(Worker& w);
     void worker_main(int tid);
@@ -439,11 +422,11 @@ void Pool::Impl::park(uint64_t last) {
         int32_t s = sleepers.v.load();
         while (s > 0) { if (sleepers.v.compare_exchange_weak(s, s - 1)) return; }
     }
-    WaitForSingleObject(sem, INFINITE);
+    sem.acquire();
 }
 
 void Pool::Impl::worker_main(int tid) {
-    if (pin) SetThreadAffinityMask(GetCurrentThread(), tmask[(size_t)tid]);
+    if (pin) nc::plat::set_current_thread_affinity(tmask[(size_t)tid]);
     Worker& w = workers[tid];
     uint64_t last = 0;
     for (;;) {
@@ -458,7 +441,7 @@ void Pool::Impl::worker_main(int tid) {
             if ((++spins & 255) == 0) {
                 const int64_t now = qpc_now();
                 if (!t0) t0 = now;
-                if (now - t0 >= spin_ticks) { park(last); t0 = 0; }
+                if (now - t0 >= spin_ns) { park(last); t0 = 0; }
             }
         }
         last = g;
@@ -485,18 +468,18 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
         I.tmask.resize((size_t)I.nthreads);
         for (int t = 0; t < I.nthreads; t++) I.tmask[(size_t)t] = I.masks[(size_t)t % I.masks.size()];
     } else {
-        DWORD_PTR proc = 0, sysm = 0;
-        if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sysm) || !proc) proc = ~(DWORD_PTR)0;
+        uint64_t proc = 0, sysm = 0;
+        if (!nc::plat::query_process_affinity(&proc, &sysm) || !proc) proc = ~uint64_t(0);
         const std::vector<UsableCore> cores = usable_cores(proc);
         const int C = (int)cores.size();
         for (const UsableCore& c : cores) I.hybrid |= c.eff != cores[0].eff;
         int e = 0;                                           // engine core: the last of the most performant class
         for (int i = 0; i < C; i++) if (cores[(size_t)i].eff >= cores[(size_t)e].eff) e = i;
         const int s = C >= 3 ? (e == 0 ? 1 : 0) : -1;        // the core left to the system
-        std::vector<DWORD_PTR> order;                        // helper t (1..) -> order[(t - 1) % size]
+        std::vector<uint64_t> order;                         // helper t (1..) -> order[(t - 1) % size]
         for (int i = 0; i < C; i++) if (i != e && i != s) order.push_back(cores[(size_t)i].first);
         if (s >= 0) order.push_back(cores[(size_t)s].first);
-        auto siblings = [&](int i) { for (DWORD_PTR m = cores[(size_t)i].rest; m; m &= m - 1) order.push_back(low_bit(m)); };
+        auto siblings = [&](int i) { for (uint64_t m = cores[(size_t)i].rest; m; m &= m - 1) order.push_back(low_bit(m)); };
         for (int i = 0; i < C; i++) if (i != e && i != s) siblings(i);
         if (s >= 0) siblings(s);
         siblings(e);
@@ -516,21 +499,19 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
     }
     if (!opt.pin) I.where = std::to_string(I.nthreads) + " threads, not pinned";
     else {
-        std::vector<DWORD_PTR> helpers(I.tmask.begin() + 1, I.tmask.end());
+        std::vector<uint64_t> helpers(I.tmask.begin() + 1, I.tmask.end());
         I.where = std::to_string(I.nthreads) + (I.nthreads == 1 ? " thread" : " threads") + ", " +
                   (opt.leave_first_core ? "placed from the process affinity mask" : "fixed logical CPUs") + ": engine thread on logical CPU " +
                   (opt.pin_caller ? cpu_list({I.tmask[0]}) : std::string("(not pinned)")) +
                   (helpers.empty() ? std::string(", no helper") : ", helpers on " + cpu_list(helpers)) + left;
     }
-    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    I.spin_ticks = (int64_t)((double)opt.spin_us * (double)f.QuadPart / 1e6);
-    I.sem = CreateSemaphoreW(nullptr, 0, 1 << 20, nullptr);
-    I.workers = (Worker*)_aligned_malloc(sizeof(Worker) * (size_t)I.nthreads, 64);
+    I.spin_ns = (int64_t)opt.spin_us * 1000LL;
+    I.workers = (Worker*)nc::plat::aligned_alloc(sizeof(Worker) * (size_t)I.nthreads, 64);
     std::memset((void*)I.workers, 0, sizeof(Worker) * (size_t)I.nthreads);
     I.closed.v.store(1);
     if (opt.pin && opt.pin_caller) {
-        I.caller_old_mask = SetThreadAffinityMask(GetCurrentThread(), I.tmask[0]);
-        I.caller_tid = GetCurrentThreadId();
+        I.caller_old_mask = nc::plat::set_current_thread_affinity(I.tmask[0]);
+        I.caller_tid = nc::plat::current_thread_id();
         if (!I.caller_old_mask) I.where += " (pinning the engine thread failed: it is not pinned)";
     }
     for (int t = 1; t < I.nthreads; t++) I.threads.emplace_back([this, t] { impl_->worker_main(t); });
@@ -539,19 +520,18 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
 const char* Pool::kernel_name() const { return impl_->use_avx512 ? "AVX-512" : "AVX2"; }
 bool Pool::hybrid() const { return impl_->hybrid; }
 const char* Pool::placement() const { return impl_->where.c_str(); }
-uint64_t Pool::thread_mask(int t) const { return t >= 0 && t < impl_->nthreads ? (uint64_t)impl_->tmask[(size_t)t] : 0; }
+uint64_t Pool::thread_mask(int t) const { return t >= 0 && t < impl_->nthreads ? impl_->tmask[(size_t)t] : 0; }
 
 Pool::~Pool() {
     Impl& I = *impl_;
     I.quit.store(true);
     I.gen.v.fetch_add(1);
-    ReleaseSemaphore(I.sem, (LONG)I.nthreads, nullptr);
+    I.sem.release(I.nthreads);
     for (auto& t : I.threads) t.join();
-    if (I.caller_old_mask && GetCurrentThreadId() == I.caller_tid) SetThreadAffinityMask(GetCurrentThread(), I.caller_old_mask);
-    CloseHandle(I.sem);
-    for (int t = 0; t < I.nthreads; t++) if (I.workers[t].lpart) _aligned_free(I.workers[t].lpart);
-    for (int t = 0; t < I.nthreads; t++) if (I.workers[t].alt_scratch) _aligned_free(I.workers[t].alt_scratch);
-    _aligned_free(I.workers);
+    if (I.caller_old_mask && nc::plat::current_thread_id() == I.caller_tid) nc::plat::set_current_thread_affinity(I.caller_old_mask);
+    for (int t = 0; t < I.nthreads; t++) if (I.workers[t].lpart) nc::plat::aligned_free(I.workers[t].lpart);
+    for (int t = 0; t < I.nthreads; t++) if (I.workers[t].alt_scratch) nc::plat::aligned_free(I.workers[t].alt_scratch);
+    nc::plat::aligned_free(I.workers);
     delete impl_;
 }
 
@@ -578,7 +558,7 @@ void Pool::evaluate(const float* x, const uint8_t* const* experts, const float* 
     I.next.v.store(0, std::memory_order_relaxed);
     I.closed.v.store(0);
     I.gen.v.fetch_add(1);
-    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
+    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) I.sem.release(s); }
 
     I.run_tasks(I.workers[0]);
 
@@ -649,8 +629,8 @@ void Pool::start_batch_(const float* const* xs, int nin, const uint8_t* const* e
         I.pptr_mem.assign(I.part_cap, nullptr);
         for (int t = 0; t < I.nthreads; t++) {
             Worker& w = I.workers[t];
-            if (w.lpart) _aligned_free(w.lpart);
-            w.lpart = (float*)_aligned_malloc(I.part_cap * NO * sizeof(float), 64);
+            if (w.lpart) nc::plat::aligned_free(w.lpart);
+            w.lpart = (float*)nc::plat::aligned_alloc(I.part_cap * NO * sizeof(float), 64);
             if (!w.lpart) { std::fputs("ek::Pool::evaluate_each: out of memory\n", stderr); std::abort(); }
             w.lcap = (int)I.part_cap;
         }
@@ -665,8 +645,8 @@ void Pool::start_batch_(const float* const* xs, int nin, const uint8_t* const* e
             for (int t = 0; t < I.nthreads; t++) {                // worker scratch of the second layout (no worker is inside a call)
                 Worker& w = I.workers[t];
                 if (w.alt_cap < ak->scratch_bytes) {
-                    if (w.alt_scratch) _aligned_free(w.alt_scratch);
-                    w.alt_scratch = _aligned_malloc(ak->scratch_bytes, 64);
+                    if (w.alt_scratch) nc::plat::aligned_free(w.alt_scratch);
+                    w.alt_scratch = nc::plat::aligned_alloc(ak->scratch_bytes, 64);
                     if (!w.alt_scratch) { std::fputs("ek::Pool::evaluate_each: out of memory\n", stderr); std::abort(); }
                     w.alt_cap = ak->scratch_bytes;
                 }
@@ -692,7 +672,7 @@ void Pool::start_batch_(const float* const* xs, int nin, const uint8_t* const* e
     I.done.v.store(0, std::memory_order_relaxed);
     I.closed.v.store(0);
     I.gen.v.fetch_add(1);
-    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
+    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) I.sem.release(s); }
     I.started = true;
 }
 

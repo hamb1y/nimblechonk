@@ -12,7 +12,7 @@
 #include "common/cpudispatch.h"
 #include "kernels/cpu/avx2/bf16_gemm_avx2.h"
 #include "kernels/cpu/avx512/bf16_gemm_avx512.h"
-#include <windows.h>
+#include "platform/cpu.h"
 
 namespace nc::vision {
 
@@ -24,7 +24,7 @@ class CpuPool {
     explicit CpuPool(int nthreads) : nt_(std::max(1, nthreads)) {
         for (int t = 1; t < nt_; t++) {
             workers_.emplace_back([this]() {
-                nc_platform_unpin_thread();
+                plat::unpin_current_thread();
                 worker_loop();
             });
         }

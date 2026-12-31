@@ -1,13 +1,8 @@
 // tier.cpp — see tier.h.
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0A00      // FILE_STORAGE_INFO (Windows 8+)
-#endif
-#define NOMINMAX
 #include "tier.h"
 #include "scan.h"
 #include "topics.h"
 
-#include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -17,9 +12,11 @@
 #include <type_traits>
 
 #include "kernels/cpu/compact.h"
-#include "expfile/expfile.h"
 #include "expfile/expfile2.h"
-#include "load/json.h"      // widen_path
+#include "platform/cpu.h"
+#include "platform/fs.h"
+#include "platform/io.h"
+#include "platform/mem.h"
 
 #include <immintrin.h>
 
@@ -28,10 +25,10 @@ namespace nc {
 namespace {
 
 constexpr u64 SECTOR = 4096;                 // alignment unit of every unbuffered read (multiple of the logical sector)
-constexpr ULONG_PTR KEY_QUIT = 0x51554954;
-constexpr ULONG_PTR KEY_START = 0x53545254;  // posted packet: "start the read of this request" (speculative reads)
-constexpr ULONG_PTR KEY_PROMO = 0x50524F4D;  // posted packet: conversion work of an asynchronous promotion (Promo)
-constexpr ULONG_PTR KEY_VAC = 0x56414341;    // posted packet: shrink_vram of a compact arena, one record into its slot (VacJob)
+constexpr uintptr_t KEY_QUIT = 0x51554954;
+constexpr uintptr_t KEY_START = 0x53545254;  // posted packet: "start the read of this request" (speculative reads)
+constexpr uintptr_t KEY_PROMO = 0x50524F4D;  // posted packet: conversion work of an asynchronous promotion (Promo)
+constexpr uintptr_t KEY_VAC = 0x56414341;    // posted packet: shrink_vram of a compact arena, one record into its slot (VacJob)
 constexpr u8 T_LOADING = 3;                  // internal tier state: SSD read in flight for the pending step
 constexpr u8 T_PREFETCH = 4;                 // internal tier state: RAM slot reserved, speculative read in flight
 constexpr u8 T_DEMOTING = 5;                 // internal tier state: displaced from VRAM by promote_async, its record is
@@ -41,27 +38,22 @@ constexpr u8 T_FILLING = 6;                  // internal tier state: an SSD expe
 constexpr u8 PF_FRESH = 1;                   // ram_pf: prefetched, not used yet, protected from eviction
 constexpr u8 PF_STALE = 2;                   // ram_pf: prefetched, not used at its target step; evictable like any resident
 
-enum ReqKind : int { K_RAM = 0, K_RAW = 1, K_FILL = 2,      // K_FILL : canonical bytes read into a Promo's bufA
-                     K_XRAW = 3 };                          // read_bench_file: a record read from the expert file, as is
-constexpr ULONG_PTR KEY_IO = 1;              // completion key of every read handle (shards and the expert file)
+enum ReqKind : int { K_RAM = 0, K_RAW = 1, K_FILL = 2 };    // K_FILL : canonical bytes read into a Promo's bufA
+constexpr uintptr_t KEY_IO = 1;              // completion key of every read handle (shards and the compact file)
 constexpr int MAX_SPLIT = 16;                // TierOptions::miss_split upper bound
 
-i64 qpc() { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }
-double qpc_freq() { static const double f = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return (double)q.QuadPart; }(); return f; }
-double ticks_ms(i64 dt) { return (double)dt * 1e3 / qpc_freq(); }
+inline i64 qpc() { return plat::monotonic_ns(); }
+inline double ticks_ms(i64 dt) { return (double)dt * 1e-6; }
 
-std::wstring widen(const std::string& s) { return widen_path(s); }
-
-// Every read is issued as 1..MAX_SPLIT pieces; the completion port hands back the piece, and the I/O thread that
-// receives the LAST piece of a request processes it (io_complete). A piece's OVERLAPPED is its first member.
+// Every read is issued as 1..MAX_SPLIT pieces; the async I/O queue hands back the piece, and the I/O thread that
+// receives the LAST piece of a request processes it (io_complete).
 struct Req;
 struct Piece {
-    OVERLAPPED ov;
     Req* q = nullptr;
 };
 
 struct Req {
-    OVERLAPPED ov;          // first member: KEY_START packets (speculative reads started by an I/O thread)
+    int idx = 0;            // index inside Impl::reqs
     int g = -1;             // global expert id
     int kind = K_RAM;       // K_RAM: the I/O thread converts into the arena slot; K_RAW: canonical bytes stay in staging
     int slot = -1;          // RAM slot (K_RAM) / caller-defined (K_RAW)
@@ -83,17 +75,17 @@ struct Req {
     i64 t_adopt = 0;
     void* promo = nullptr;  // K_FILL: the Promo whose bufA receives the record
     // ---- source, pieces
-    bool xf = false;        // read from the expert file (record layout); false: from the shard (canonical bytes)
-    bool x2 = false;        // read from the compact file (a compact record of xlen bytes; xf is false then)
+    bool x2 = false;        // read from the compact file (a compact record of xlen bytes); false: from the shard
     u32 xlen = 0;           // x2: the record's length (its table entry)
     u64 off = 0;            // offset of the read in its file (sector-aligned)
-    u8* dst = nullptr;      // where the bytes land: the staging buffer, or (K_RAM from the file) the arena slot itself
-    u8* canon = nullptr;    // K_RAW / K_XRAW once complete: the canonical bytes (resp. the record)
-    u8* cbuf = nullptr;     // K_RAW from the file: the buffer from_record writes into (load_initial)
+    u8* dst = nullptr;      // where the bytes land: the staging buffer, or (K_RAM from compact file) the arena slot itself
+    u8* canon = nullptr;    // K_RAW once complete: the canonical bytes
+    u8* cbuf = nullptr;     // K_RAW from the compact file: the buffer to_canonical writes into (load_initial)
     int nparts = 1;         // pieces of the read (TierOptions::miss_split for a miss that is alone)
     bool alone = false;     // a miss issued when nothing else was in flight (statistics)
-    int inject = 0;         // tests: TierOptions::debug_xf_fail_mode applied to this read
-    LONG left = 0, got = 0, err = 0;   // pieces outstanding, bytes received, first error (Interlocked*)
+    int inject = 0;         // tests: TierOptions::debug_xf2_fail_mode applied to this read
+    std::atomic<int32_t> left{0}, got{0};
+    std::atomic<uint32_t> err{0};
     Piece part[MAX_SPLIT];
 };
 
@@ -102,7 +94,6 @@ struct Req {
 enum PromoState : int { PR_FREE = 0, PR_PREP = 1, PR_ISSUED = 2, PR_CONVERT = 3,
                         PR_COPY = 4 };      // promote_stream: P is on its way into slot vs and still a RAM resident
 struct Promo {
-    OVERLAPPED ov;          // first member: posted to the completion port with KEY_PROMO
     int state = PR_FREE;
     int work = 0;           // posted work: 1 = from_record(RAM slot ps -> bufA), 2 = to_record(bufB -> RAM slot ps)
     std::atomic<int> done{0};
@@ -131,35 +122,6 @@ struct UsageHeader {
     u32 reserved;
     u64 ident;               // checkpoint identity
 };
-
-// ------------------------------------------------------------------------------------------------ I/O ring
-// The few declarations of the Windows 11 I/O ring interface (ioringapi.h) this file uses; the functions are looked up at
-// run time, so the program still starts on systems without them.
-struct RingRef { int kind; union { void* p; struct { u32 index, offset; } r; } u; };      // IORING_HANDLE_REF / IORING_BUFFER_REF
-struct RingCqe { ULONG_PTR user; HRESULT hr; ULONG_PTR info; };
-struct RingCaps { int max_version; u32 max_sq, max_cq; int features; };
-struct RingFlags { int required, advisory; };
-static_assert(sizeof(RingRef) == 16 && sizeof(RingCqe) == 24, "I/O ring layouts");
-struct RingApi {
-    HRESULT(WINAPI* caps)(RingCaps*) = nullptr;
-    HRESULT(WINAPI* create)(int, RingFlags, u32, u32, void**) = nullptr;
-    HRESULT(WINAPI* submit)(void*, u32, u32, u32*) = nullptr;
-    HRESULT(WINAPI* close)(void*) = nullptr;
-    HRESULT(WINAPI* pop)(void*, RingCqe*) = nullptr;
-    HRESULT(WINAPI* set_event)(void*, HANDLE) = nullptr;
-    HRESULT(WINAPI* read)(void*, RingRef, RingRef, u32, u64, ULONG_PTR, int) = nullptr;
-    HRESULT(WINAPI* reg_files)(void*, u32, const HANDLE*, ULONG_PTR) = nullptr;
-    bool ok = false;
-    RingApi() {
-        HMODULE k = GetModuleHandleW(L"kernelbase.dll");
-        if (!k) return;
-        auto get = [&](auto& f, const char* n) { f = (std::remove_reference_t<decltype(f)>)(void*)GetProcAddress(k, n); return f != nullptr; };
-        ok = get(caps, "QueryIoRingCapabilities") && get(create, "CreateIoRing") && get(submit, "SubmitIoRing") && get(close, "CloseIoRing") &&
-             get(pop, "PopIoRingCompletion") && get(set_event, "SetIoRingCompletionEvent") && get(read, "BuildIoRingReadFile") &&
-             get(reg_files, "BuildIoRingRegisterFileHandles");
-    }
-};
-const RingApi& ring_api() { static const RingApi a; return a; }
 
 } // namespace
 
@@ -208,9 +170,10 @@ struct Tiers::Impl {
     // ---- RAM tier
     u8* arena = nullptr;
     size_t arena_bytes = 0;
+    size_t arena_alloc_bytes = 0;
     int n_ram = 0;
     bool locked = false, ws_changed = false;
-    SIZE_T ws_min0 = 0, ws_max0 = 0;
+    size_t ws_min0 = 0, ws_max0 = 0;
     std::vector<i32> ram_owner;          // expert in the slot (also while it is being loaded), -1 = free
     std::vector<u32> ram_pin;            // == epoch: used by the pending step, not evictable
     std::vector<i32> ram_free;
@@ -220,18 +183,15 @@ struct Tiers::Impl {
     std::vector<i32> vram_owner, vram_free;
 
     // ---- I/O
-    std::vector<HANDLE> files;
-    HANDLE iocp = nullptr, ev = nullptr;
-    HANDLE low_xf = nullptr, low_xf2 = nullptr;      // TierOptions::prefetch_low_prio: low-priority handles for speculative reads
-    // the I/O ring (TierOptions::miss_ring), engine thread only
-    void* ring = nullptr;
-    HANDLE ring_xf2 = nullptr;           // the compact file's handle for the ring (not bound to the completion port)
-    int ring_out = 0;                    // pieces submitted and not yet popped
+    std::vector<plat::FileHandle> files;
+    std::unique_ptr<plat::AsyncIoQueue> ioq;
+    plat::Event ev{false, false};
+    plat::FileHandle low_xf2{};          // TierOptions::prefetch_low_prio: low-priority handle for speculative reads
     int pf_inflight_built = 1;           // TierOptions::prefetch_inflight at construction
     std::vector<std::thread> threads;
     u8* stage_mem = nullptr;
     size_t stage_one = 0, stage_total = 0;
-    std::vector<Req> reqs;
+    std::vector<std::unique_ptr<Req>> reqs;
     std::vector<int> req_free;
     int inflight = 0;                    // requests allocated (in flight, or completed and not yet released)
     std::atomic<Req*> done{nullptr};
@@ -342,25 +302,17 @@ struct Tiers::Impl {
     bool save_warned = false;            // a non-fatal save_usage failure was reported
     Stats st;
 
-    // ---- expert file
-    expfile::File xf;                    // open and bound to the completion port when in use
-    bool content_done = false;           // ident already includes the content part (computed with the file's identity)
-    std::atomic<bool> xf_dead{false};    // a file read failed: every later request reads the shards
-    std::atomic<u64> xf_issued{0};       // file reads started (tests: debug_xf_fail_at)
-    std::atomic<u64> a_xf_fallbacks{0}, a_xf_verified{0};
-    std::atomic<i64> a_xf_verify_ticks{0};
-    std::atomic<int> io_infl{0};         // requests whose read is in flight (any kind, any source)
-    bool in_load = false;                // load_initial is running (its file reads are counted in load_xf)
-    u8* cbuf_mem = nullptr;              // load_initial: one canonical buffer per request (VRAM targets read from the file)
-    mutable std::mutex xf_mu;            // xf_status, xf2_status (written by an I/O thread on a failure)
-    std::string xf_status;
-    std::string xf_path;
-
     // ---- compact arena (tier.h "COMPACT ARENA")
-    expfile2::File xf2;                  // open and bound to the completion port when in use
+    bool content_done = false;           // ident already includes the content part (computed with the file's identity)
+    std::atomic<int> io_infl{0};         // requests whose read is in flight (any kind, any source)
+    bool in_load = false;                // load_initial is running (its file reads are counted in load_xf2)
+    u8* cbuf_mem = nullptr;              // load_initial: one canonical buffer per request (VRAM targets read from compact file)
+    size_t cbuf_bytes = 0;
+    mutable std::mutex xf_mu;            // xf2_status (written by an I/O thread on a failure)
+    expfile2::File xf2;                  // open and bound to the async queue when in use
     bool cx = false;                     // the arena holds compact records (decided at construction)
     bool ncx_only = false;               // NimbleChonkXModel (.ncxmodel): experts live exclusively in xf2 (no raw expert shards)
-    std::atomic<bool> xf2_dead{false};   // a compact-file read failed: later requests read the version-1 file or the shards
+    std::atomic<bool> xf2_dead{false};   // a compact-file read failed: later requests read the shards
     std::atomic<u64> xf2_issued{0};      // compact-file reads started (tests: debug_xf2_fail_at)
     std::atomic<u64> a_xf2_fallbacks{0}, a_xf2_checked{0}, a_cx_encodes{0}, a_cx_expands{0};
     std::atomic<i64> a_xf2_check_ticks{0}, a_cx_encode_ticks{0}, a_cx_expand_ticks{0};
@@ -375,7 +327,6 @@ struct Tiers::Impl {
     std::vector<Keep> keep_moves;
     // shrink_vram of a compact arena: an expert leaving the VRAM for the RAM is converted on an I/O thread
     struct VacJob {
-        OVERLAPPED ov;                   // first member: posted with KEY_VAC
         u8* buf = nullptr;               // its canonical bytes (downloaded by the engine thread)
         int v = -1, rs = -1;             // the expert, its RAM slot
         size_t bad = 0;                  // scale bytes 255 (then it becomes an SSD expert)
@@ -390,7 +341,7 @@ struct Tiers::Impl {
     }
     // engine thread: wait for a job and set the tables of its expert
     void vac_done(VacJob* j) {
-        for (int i = 0; !j->done.load(std::memory_order_acquire); i++) { if (i < 4096) _mm_pause(); else SwitchToThread(); }
+        for (int i = 0; !j->done.load(std::memory_order_acquire); i++) { if (i < 4096) _mm_pause(); else plat::yield_thread(); }
         if (!j->used) return;
         j->used = false;
         if (j->bad && cpu.fast()) {      // the fast kernel cannot hold it: an SSD expert (a later routing dies as for any such expert)
@@ -605,32 +556,30 @@ struct Tiers::Impl {
 
     // ------------------------------------------------------------------------------------------ I/O
     void worker() {
+        plat::IoCompletion c{};
         for (;;) {
-            DWORD bytes = 0;
-            ULONG_PTR key = 0;
-            OVERLAPPED* pov = nullptr;
-            const BOOL ok = GetQueuedCompletionStatus(iocp, &bytes, &key, &pov, INFINITE);
-            if (!pov) {
-                if (!ok) die("tier: GetQueuedCompletionStatus failed (error %lu)", GetLastError());
-                if (key == KEY_QUIT) return;
-                continue;
+            if (!ioq->poll_completion(&c, -1)) die("tier: AsyncIoQueue::poll_completion failed");
+            if (c.user_key == KEY_QUIT) return;
+            if (c.user_key == KEY_START) { start_read((Req*)c.user_ptr); continue; }     // posted by pump(): issue the read here
+            if (c.user_key == KEY_PROMO) { promo_work((Promo*)c.user_ptr); continue; }   // posted by promote_async()
+            if (c.user_key == KEY_VAC) { vac_work((VacJob*)c.user_ptr); continue; }      // posted by shrink_vram() (compact arena)
+            if (!c.user_ptr) continue;
+            Req* q = ((Piece*)c.user_ptr)->q;                                            // KEY_IO: one piece of a read
+            if (!c.ok) {
+                uint32_t exp = 0;
+                q->err.compare_exchange_strong(exp, c.err ? c.err : (c.eof ? 38u : 1u), std::memory_order_acq_rel);
             }
-            if (key == KEY_START) { start_read((Req*)pov); continue; }     // posted by pump(): issue the read here
-            if (key == KEY_PROMO) { promo_work((Promo*)pov); continue; }    // posted by promote_async()
-            if (key == KEY_VAC) { vac_work((VacJob*)pov); continue; }       // posted by shrink_vram() (compact arena)
-            Req* q = ((Piece*)pov)->q;                                      // KEY_IO: one piece of a read
-            if (!ok) { const DWORD e = GetLastError(); InterlockedCompareExchange(&q->err, (LONG)(e ? e : 1), 0); }
-            InterlockedExchangeAdd(&q->got, (LONG)bytes);
-            if (InterlockedDecrement(&q->left) != 0) continue;              // other pieces outstanding
+            q->got.fetch_add((int32_t)c.bytes, std::memory_order_relaxed);
+            if (q->left.fetch_sub(1, std::memory_order_acq_rel) != 1) continue;          // other pieces outstanding
             io_complete(q);
         }
     }
     // Any thread, once every piece of q has completed (or failed to start).
     void io_complete(Req* q) {
-        const LONG e = q->err;
-        const u64 got = (u64)(u32)q->got;
-        if (q->x2) {                                    // the compact file: any failure -> the version-1 file / the shards
-            if (e) { xf2_fallback(q, strf("read error %lu", (unsigned long)e)); return; }
+        const uint32_t e = q->err.load(std::memory_order_acquire);
+        const u64 got = (u64)(u32)q->got.load(std::memory_order_acquire);
+        if (q->x2) {                                    // the compact file: any failure -> the shards
+            if (e) { xf2_fallback(q, strf("read error %u", e)); return; }
             if (got != q->len) { xf2_fallback(q, strf("short read, %llu of %u bytes", (unsigned long long)got, q->len)); return; }
             if (q->inject == 3)                         // tests: 64 bytes spread over the record's code sections
                 for (size_t i = 0; i < 64; i++) q->dst[cx::CODES_OFF + (i * (q->xlen - cx::CODES_OFF - 64) / 64 + (size_t)q->g * 7919u) % (q->xlen - cx::CODES_OFF - 64)] ^= 0x10;
@@ -650,36 +599,24 @@ struct Tiers::Impl {
             a_xf2_check_ticks.fetch_add(qpc() - q->t1, std::memory_order_relaxed);
             a_xf2_checked.fetch_add(1, std::memory_order_relaxed);
             if (!good) { xf2_fallback(q, "record check failed: " + why); return; }
-        } else if (!q->xf) {
+        } else {
             const ExpertLoc& L = loc[(size_t)q->g];
-            if (e) die("tier: SSD read of expert %d failed (shard %d, offset %llu, error %lu)", q->g, L.shard, (unsigned long long)L.offset, (unsigned long)e);
+            if (e) die("tier: SSD read of expert %d failed (shard %d, offset %llu, error %u)", q->g, L.shard, (unsigned long long)L.offset, e);
             if (got < (u64)q->skew + rec)       // a read reaching past the end of the shard is short but complete (4 Nano experts)
                 die("tier: short SSD read of expert %d (shard %d, offset %llu): got %llu bytes, need %llu", q->g, L.shard,
                     (unsigned long long)L.offset, (unsigned long long)got, (unsigned long long)(q->skew + rec));
-        } else {
-            if (e) { xf_fallback(q, strf("read error %lu", (unsigned long)e)); return; }
-            if (got != q->len) { xf_fallback(q, strf("short read, %llu of %u bytes", (unsigned long long)got, q->len)); return; }
-            if (q->inject == 3)                         // tests: a corrupt record (64 bytes spread over it)
-                for (size_t i = 0; i < 64; i++) q->dst[(i * rec / 64 + (size_t)q->g * 7919u) % rec] ^= 0x10;
-        }
-        if (!q->x2) q->t1 = qpc();                     // x2: set before its check (the check counts as conversion time)
-        if (q->xf && opt.expfile_verify) {             // the record against its stored checksum, before anything uses it
-            const bool good = xf.check(q->g, q->dst);
-            a_xf_verify_ticks.fetch_add(qpc() - q->t1, std::memory_order_relaxed);
-            a_xf_verified.fetch_add(1, std::memory_order_relaxed);
-            if (!good) { xf_fallback(q, "a record does not match its checksum"); return; }
+            q->t1 = qpc();
         }
         io_infl.fetch_sub(1, std::memory_order_acq_rel);
         if (q->real && real_infl.fetch_sub(1, std::memory_order_acq_rel) == 1) {      // the SSD is free: start the armed speculative read
             Req* a = armed.exchange(nullptr, std::memory_order_acq_rel);
-            // another I/O thread issues it (ReadFile costs ~50 us): this one goes on converting the read the step waits for
-            if (a && !PostQueuedCompletionStatus(iocp, 0, KEY_START, &a->ov)) start_read(a);
+            // another I/O thread issues it: this one goes on converting the read the step waits for
+            if (a && !ioq->post_user(KEY_START, a)) start_read(a);
         }
         if (q->kind == K_RAM) {
             if (q->x2) q->bad = 0;                      // the compact record is in its slot already
-            else if (cx) q->bad = q->xf ? raw_to_slot(q->stage, q->g, ram_ptr(q->slot))      // a fallback read into a compact arena
-                                        : canonical_to_slot(q->stage + q->skew, q->g, ram_ptr(q->slot), false);
-            else q->bad = q->xf ? 0 : cpu.to_record(q->stage + q->skew, ram_ptr(q->slot), q->nt);   // file: already a record
+            else if (cx) q->bad = canonical_to_slot(q->stage + q->skew, q->g, ram_ptr(q->slot), false);  // a fallback read into a compact arena
+            else q->bad = cpu.to_record(q->stage + q->skew, ram_ptr(q->slot), q->nt);
         } else if (q->kind == K_FILL) {                 // refill_vram: canonical bytes -> the promotion's pinned buffer
             Promo* j = (Promo*)q->promo;
             if (q->x2) { compact_to_canonical(q->stage, j->bufA); j->up = j->bufA; }
@@ -687,60 +624,31 @@ struct Tiers::Impl {
             j->done.store(1, std::memory_order_release);
         } else if (q->kind == K_RAW) {
             if (q->x2) { compact_to_canonical(q->stage, q->cbuf); q->canon = q->cbuf; }
-            else if (q->xf) { cpu.from_record(q->stage, q->cbuf); q->canon = q->cbuf; }
             else q->canon = q->stage + q->skew;
-        } else q->canon = q->stage;                     // K_XRAW: the record as read
+        }
         q->t2 = qpc();
         Req* head = done.load(std::memory_order_relaxed);
         do { q->next = head; } while (!done.compare_exchange_weak(head, q, std::memory_order_release, std::memory_order_relaxed));
-        SetEvent(ev);
-    }
-    // Any thread: a read from the expert file failed (error, short read, checksum). The file is not used any more
-    // (xf_dead: every later request reads the shards); THIS request is re-issued from its shard, into its staging
-    // buffer, and completes like any shard read (its t0 is kept: the time lost counts as read time). Nothing has
-    // consumed its bytes: a request is handed to the engine thread only by io_complete's success path.
-    void xf_fallback(Req* q, const std::string& why) {
-        if (!xf_dead.exchange(true, std::memory_order_acq_rel)) {
-            std::lock_guard<std::mutex> lk(xf_mu);
-            xf_status = strf("expert file %s: no longer used after a failed read of expert %d (%s); the checkpoint shards are read instead",
-                             xf_path.c_str(), q->g, why.c_str());
-            if (opt.verbose) fprintf(stderr, "tiers: warning: %s\n", xf_status.c_str());
-        }
-        a_xf_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        if (q->kind == K_XRAW) die("tier: read_bench_file: the expert file failed (%s)", why.c_str());
-        set_shard_source(q);
-        start_read(q, true);
+        ev.signal();
     }
     // Any thread: a read from the COMPACT file failed (error, short read, structural check, checksum). The compact file
-    // is not used any more (xf2_dead); THIS request is re-issued from the version-1 file when it is in use, else from the
-    // shard, into its staging buffer; io_complete then converts what it reads (a K_RAM request of a compact arena: the raw
-    // record is encoded into the slot). Nothing has consumed its bytes (only io_complete's success path hands a request on).
+    // is not used any more (xf2_dead); THIS request is re-issued from its shard into its staging buffer; io_complete then
+    // converts what it reads (a K_RAM request of a compact arena: encoded into the slot).
     void xf2_fallback(Req* q, const std::string& why) {
+        if (ncx_only) die("tier: .ncxmodel compact file read of expert %d failed (%s)", q->g, why.c_str());
         if (!xf2_dead.exchange(true, std::memory_order_acq_rel)) {
             std::lock_guard<std::mutex> lk(xf_mu);
-            xf2_status = strf("compact file %s: no longer used after a failed read of expert %d (%s); %s are read instead and converted into "
-                              "compact records", xf2_path.c_str(), q->g, why.c_str(), xf_active() ? "the version-1 expert file's records" : "the checkpoint shards");
+            xf2_status = strf("compact file %s: no longer used after a failed read of expert %d (%s); the checkpoint shards are read instead and "
+                              "converted into compact records", xf2_path.c_str(), q->g, why.c_str());
             if (opt.verbose) fprintf(stderr, "tiers: warning: %s\n", xf2_status.c_str());
         }
         a_xf2_fallbacks.fetch_add(1, std::memory_order_relaxed);
-        if (xf_active()) set_v1_source(q);
-        else set_shard_source(q);
+        set_shard_source(q);
         start_read(q, true);
-    }
-    void set_v1_source(Req* q) {
-        q->x2 = false;
-        q->xf = true;
-        q->skew = 0;
-        q->len = xf.read_bytes();
-        q->off = xf.offset_g(q->g);
-        q->dst = q->kind == K_RAM && !cx ? ram_ptr(q->slot) : q->stage;     // a raw record lands in its raw arena slot
-        q->nparts = 1;
-        q->inject = 0;
     }
     void set_shard_source(Req* q) {
         const ExpertLoc& L = loc[(size_t)q->g];
         const u64 a0 = L.offset & ~(SECTOR - 1), a1 = (L.offset + rec + SECTOR - 1) & ~(SECTOR - 1);
-        q->xf = false;
         q->x2 = false;
         q->skew = (u32)(L.offset - a0);
         q->len = (u32)(a1 - a0);
@@ -750,7 +658,6 @@ struct Tiers::Impl {
         q->inject = 0;
     }
     void set_x2_source(Req* q) {
-        q->xf = false;
         q->x2 = true;
         q->skew = 0;
         q->xlen = xf2.entry(q->g).length;
@@ -761,15 +668,12 @@ struct Tiers::Impl {
         q->inject = 0;
     }
 
-    bool xf_active() const { return xf.is_open() && !xf_dead.load(std::memory_order_acquire); }
-
     // Engine thread: a request with everything prepared for its read (not started). want_xf: this read may come from the
-    // expert files (it does when one is in use); false for the reads that must see the checkpoint itself (identity,
-    // read_bench) and for the slab fill with expfile_vram off. A read for the arena (K_RAM) takes the compact file first
-    // when the arena is compact; a read for the VRAM (K_RAW) the version-1 file first (canonical bytes as before).
+    // compact file (it does when in use); false for reads that must see the checkpoint itself (identity, read_bench) and
+    // for the slab fill with expfile2_vram off.
     Req* alloc_req(int g, int kind, int slot_, int user, bool nt, bool want_xf = true) {
         if (req_free.empty()) die("tier: internal error: no free read request");
-        Req* q = &reqs[(size_t)req_free.back()];
+        Req* q = reqs[(size_t)req_free.back()].get();
         req_free.pop_back();
         q->g = g; q->kind = kind; q->slot = slot_; q->user = user; q->nt = nt; q->bad = 0; q->next = nullptr;
         q->eng_spec = q->back = q->expired = q->adopted = q->real = false;
@@ -777,17 +681,12 @@ struct Tiers::Impl {
         q->canon = nullptr;
         q->alone = false;
         q->x2 = false;
-        const bool x2_first = (want_xf || ncx_only) && kind == K_RAM && cx && xf2_active();
-        const bool x2_later = (want_xf || ncx_only) && (kind == K_RAW || kind == K_FILL) && (!xf_active() || ncx_only) && xf2_active();
-        if (x2_first || x2_later) {
+        const bool use_x2 = (want_xf || ncx_only) && xf2_active() && (kind == K_RAM ? cx : (kind == K_RAW || kind == K_FILL));
+        if (use_x2) {
             set_x2_source(q);
             if (!in_load) st.xf2_reads++;
-        } else if (want_xf && xf_active()) {
-            set_v1_source(q);                                       // raw arena: a record lands in its slot, no conversion
-            if (!in_load) st.xf_reads++;
         } else {
             if (ncx_only) die("tier: internal error: raw shard read requested on .ncxmodel (kind=%d, g=%d)", kind, g);
-            if (kind == K_XRAW) die("tier: internal error: a file read without the expert file");
             set_shard_source(q);
         }
         inflight++;
@@ -799,113 +698,23 @@ struct Tiers::Impl {
         const int want = std::max(1, std::min(q->nparts, (int)sectors));
         const u32 per = (u32)(((sectors + (u32)want - 1) / (u32)want) * SECTOR);
         q->nparts = (int)((q->len + per - 1) / per);
-        q->left = q->nparts;
-        q->got = 0;
-        q->err = 0;
+        q->left.store(q->nparts, std::memory_order_release);
+        q->got.store(0, std::memory_order_relaxed);
+        q->err.store(0, std::memory_order_relaxed);
         return per;
     }
 
-    // ------------------------------------------------------------------------------------------ I/O ring (engine thread)
-    // Opens the ring and registers the compact file. false (with *why): the completion port is used.
-    bool ring_open(std::string* why) {
-        if (ring) return true;
-        const RingApi& A = ring_api();
-        if (!cx || !xf2.is_open()) { *why = "the compact file is not in use"; return false; }
-        if (!A.ok) { *why = "this Windows has no I/O ring"; return false; }
-        RingCaps cp{};
-        HRESULT hr = A.caps(&cp);
-        // features: 1 = emulated in user mode, 2 = completion event
-        if (FAILED(hr) || cp.max_version < 1 || (cp.features & 1) || !(cp.features & 2)) {
-            *why = strf("I/O ring version %d, features %d", cp.max_version, cp.features);
-            return false;
-        }
-        ring_xf2 = ReOpenFile((HANDLE)xf2.handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
-        if (ring_xf2 == INVALID_HANDLE_VALUE) { ring_xf2 = nullptr; *why = strf("cannot reopen the compact file (error %lu)", GetLastError()); return false; }
-        const u32 sq = std::min<u32>(256, cp.max_sq), cq = std::min<u32>(1024, cp.max_cq);
-        hr = A.create(cp.max_version, RingFlags{0, 0}, sq, cq, &ring);
-        if (FAILED(hr)) { ring = nullptr; *why = strf("CreateIoRing failed (0x%08lx)", (unsigned long)hr); ring_close(); return false; }
-        auto one = [&](HRESULT b) {                     // submits one registration and waits for its result
-            u32 n = 0;
-            RingCqe c{};
-            if (FAILED(b)) return b;
-            HRESULT r = A.submit(ring, 1, INFINITE, &n);
-            if (FAILED(r)) return r;
-            r = A.pop(ring, &c);
-            return r == S_OK ? c.hr : (HRESULT)E_FAIL;
-        };
-        const HANDLE h = ring_xf2;
-        hr = one(A.reg_files(ring, 1, &h, 0));
-        if (FAILED(hr)) { *why = strf("registering the compact file failed (0x%08lx)", (unsigned long)hr); ring_close(); return false; }
-        hr = A.set_event(ring, ev);
-        if (FAILED(hr)) { *why = strf("SetIoRingCompletionEvent failed (0x%08lx)", (unsigned long)hr); ring_close(); return false; }
-        if (opt.verbose) fprintf(stderr, "tiers: demand reads through an I/O ring (version %d)\n", cp.max_version);
-        return true;
-    }
-    void ring_close() {
-        if (ring) ring_api().close(ring);
-        ring = nullptr;
-        if (ring_xf2) CloseHandle(ring_xf2);
-        ring_xf2 = nullptr;
-    }
-    bool ring_use(const Req* q) const { return opt.miss_ring && ring && q->x2 && q->kind == K_RAM && !opt.debug_xf2_fail_at; }
-    // start_real through the ring: the pieces are queued, ring_submit() starts them
-    void ring_queue(Req* q) {
-        const RingApi& A = ring_api();
-        q->real = true;
-        real_infl.fetch_add(1, std::memory_order_acq_rel);
-        q->t0 = qpc();
-        io_infl.fetch_add(1, std::memory_order_acq_rel);
-        st.ring_reads++;
-        const u32 per = split_pieces(q);
-        const int n = q->nparts;
-        RingRef f{}, b{};
-        f.kind = 1;                                     // registered file 0
-        for (int i = 0; i < n; i++) {
-            const u32 o = (u32)i * per, l = std::min(per, q->len - o);
-            q->part[i].q = q;
-            b.u.p = q->dst + o;                         // kind 0: a plain address
-            HRESULT hr = A.read(ring, f, b, l, q->off + o, (ULONG_PTR)&q->part[i], 0);
-            if (FAILED(hr)) { ring_submit(); hr = A.read(ring, f, b, l, q->off + o, (ULONG_PTR)&q->part[i], 0); }      // the queue was full
-            if (SUCCEEDED(hr)) ring_out++;
-            else ring_piece(&q->part[i], hr, 0);
-        }
-    }
-    void ring_submit() {
-        u32 n = 0;
-        const HRESULT hr = ring_api().submit(ring, 0, 0, &n);
-        if (FAILED(hr)) die("tiers: SubmitIoRing failed (0x%08lx); run with --miss-io port", (unsigned long)hr);
-    }
-    void ring_piece(Piece* p, HRESULT hr, u64 bytes) {
-        Req* q = p->q;
-        if (FAILED(hr)) InterlockedCompareExchange(&q->err, (LONG)(HRESULT_CODE(hr) ? HRESULT_CODE(hr) : 1), 0);
-        InterlockedExchangeAdd(&q->got, (LONG)bytes);
-        if (InterlockedDecrement(&q->left) == 0) io_complete(q);      // the checks of any other read; a failure re-issues it on the port
-    }
-    void ring_drain() {
-        RingCqe c;
-        while (ring_out > 0 && ring_api().pop(ring, &c) == S_OK) {
-            ring_out--;
-            ring_piece((Piece*)c.user, c.hr, (u64)c.info);
-        }
-    }
     // Starts the read of a prepared request (engine thread, or an I/O thread for a posted KEY_START packet or a fallback).
+    // On Linux io_uring, all split pieces are submitted in a single io_uring_submit syscall via submit_batch.
     // restart: a fallback re-issue (t0 and the in-flight count are kept).
     void start_read(Req* q, bool restart = false) {
         if (!restart) {
             q->t0 = qpc();
             io_infl.fetch_add(1, std::memory_order_acq_rel);
         }
-        HANDLE h = q->x2 ? (HANDLE)xf2.handle() : q->xf ? (HANDLE)xf.handle() : files[(size_t)loc[(size_t)q->g].shard];
-        if (q->eng_spec && opt.prefetch_low_prio) {                    // a speculative read: low I/O priority (prefetch_low_prio)
-            if (q->x2 && low_xf2) h = low_xf2;
-            else if (q->xf && !q->x2 && low_xf) h = low_xf;
-        }
+        plat::FileHandle h = q->x2 ? xf2.handle() : files[(size_t)loc[(size_t)q->g].shard];
+        if (q->eng_spec && opt.prefetch_low_prio && q->x2 && low_xf2) h = low_xf2;
         u64 off = q->off;
-        if (q->xf && opt.debug_xf_fail_at && xf_issued.fetch_add(1, std::memory_order_relaxed) + 1 == opt.debug_xf_fail_at) {
-            q->inject = opt.debug_xf_fail_mode;                         // tests only
-            if (q->inject == 1) off = xf.header().file_bytes;          // past the end: an error
-            else if (q->inject == 2) off = xf.header().file_bytes - SECTOR;   // straddles the end: a short read
-        }
         if (q->x2 && opt.debug_xf2_fail_at && xf2_issued.fetch_add(1, std::memory_order_relaxed) + 1 == opt.debug_xf2_fail_at) {
             q->inject = opt.debug_xf2_fail_mode;                        // tests only
             if (q->inject == 1) off = xf2.header().file_bytes;         // past the end: an error
@@ -914,24 +723,22 @@ struct Tiers::Impl {
         // pieces of whole sectors (the last one may be shorter)
         const u32 per = split_pieces(q);
         const int n = q->nparts;
+        plat::IoRequest batch[MAX_SPLIT];
         for (int i = 0; i < n; i++) {
             Piece& p = q->part[i];
             const u32 o = (u32)i * per, l = std::min(per, q->len - o);
-            memset(&p.ov, 0, sizeof p.ov);
             p.q = q;
-            p.ov.Offset = (DWORD)((off + o) & 0xFFFFFFFFull);
-            p.ov.OffsetHigh = (DWORD)((off + o) >> 32);
-            if (!ReadFile(h, q->dst + o, l, nullptr, &p.ov)) {
-                const DWORD e = GetLastError();
-                if (e != ERROR_IO_PENDING) {
-                    if (!q->xf && !q->x2)
-                        die("tier: cannot start the SSD read of expert %d (shard %d, offset %llu, %u bytes): error %lu", q->g,
-                            loc[(size_t)q->g].shard, (unsigned long long)(off + o), l, e);
-                    // no completion packet comes for this piece: count it as completed with an error
-                    InterlockedCompareExchange(&q->err, (LONG)(e ? e : 1), 0);
-                    if (InterlockedDecrement(&q->left) == 0) { io_complete(q); return; }
-                }
-            }
+            batch[i] = plat::IoRequest{h, off + o, q->dst + o, l, KEY_IO, &p, false};
+        }
+        const size_t accepted = ioq->submit_batch(batch, (size_t)n);
+        if (accepted < (size_t)n) {
+            if (!q->x2)
+                die("tier: cannot start the SSD read of expert %d (shard %d, offset %llu, %u bytes)", q->g,
+                    loc[(size_t)q->g].shard, (unsigned long long)off, q->len);
+            const int failed = n - (int)accepted;
+            uint32_t exp = 0;
+            q->err.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel);
+            if (q->left.fetch_sub(failed, std::memory_order_acq_rel) == failed) { io_complete(q); return; }
         }
     }
     void start_real(Req* q) {
@@ -946,7 +753,7 @@ struct Tiers::Impl {
     }
     void release(Req* q) {
         q->eng_spec = false;
-        req_free.push_back((int)(q - reqs.data()));
+        req_free.push_back(q->idx);
         inflight--;
     }
 
@@ -956,7 +763,7 @@ struct Tiers::Impl {
             if (pf_live[i].g == g) { pf_live[i] = pf_live.back(); pf_live.pop_back(); return; }
     }
     Req* find_spec(int g) {
-        for (Req& q : reqs) if (q.eng_spec && q.g == g) return &q;
+        for (auto& qp : reqs) if (qp->eng_spec && qp->g == g) return qp.get();
         die("tier: internal error: no speculative request for expert %d", g);
     }
     static int rank_bucket(int rank) { return std::min(rank, Tiers::Stats::PF_RANKS - 1); }
@@ -997,7 +804,6 @@ struct Tiers::Impl {
     // Takes everything off the completion stack: speculative completions are finalised here, the others are appended
     // to `ready`.
     void collect() {
-        if (ring_out > 0) ring_drain();
         Req* l = done.exchange(nullptr, std::memory_order_acquire);
         while (l) {
             Req* nx = l->next;
@@ -1042,8 +848,8 @@ struct Tiers::Impl {
     // resident evicted) only now, so a prediction that is cancelled before its read starts costs nothing.
     // While real reads are outstanding ONE request is prepared and armed instead (see `armed`).
     void start_spec(Req* q) {
-        // ReadFile on 3.3 MB costs the caller ~50 us (the pages are probed and locked): let an I/O thread do it
-        if (!opt.prefetch_offload || !PostQueuedCompletionStatus(iocp, 0, KEY_START, &q->ov)) start_read(q);
+        // Offload submission of speculative reads to an I/O thread
+        if (!opt.prefetch_offload || !ioq->post_user(KEY_START, q)) start_read(q);
     }
     void pump() {
         const bool now = real_out == 0 || !opt.prefetch_yield;
@@ -1090,13 +896,13 @@ struct Tiers::Impl {
         const i64 t0 = qpc();
         // Spin first: in finish() the engine thread has nothing else to do, a cold 3.3 MB read takes ~0.8 ms and a wake-up
         // through the event costs tens of microseconds. Longer waits (several misses in flight, bulk loading) block.
-        const i64 spin = (i64)(qpc_freq() * 2e-3);
+        const i64 spin = 2'000'000; // 2 ms in nanoseconds
         for (;;) {
             for (int i = 0; i < 64 && !done.load(std::memory_order_relaxed); i++) _mm_pause();
             l = take_ready();
             if (l) break;
             if (idle && waiting && waiting(waiting_arg)) idle = false;
-            if (qpc() - t0 > spin) WaitForSingleObject(ev, ring_out > 0 ? 20 : INFINITE);      // (the ring signals ev too)
+            if (qpc() - t0 > spin) ev.wait(-1);
         }
         st.ms_wait += ticks_ms(qpc() - t0);
         return l;
@@ -1150,35 +956,36 @@ struct Tiers::Impl {
     enum UsageFile { U_NONE, U_OK, U_OTHER, U_BUSY };      // no file, read, not for this checkpoint or damaged (*why), it cannot be opened (*why)
     // Another program (a backup, a virus scanner, another nc) may hold the file for a moment: asked again, 20 times in a second.
     UsageFile read_usage(UsageCounts& u, std::string* why_not, int tries = 20) {
-        HANDLE h = INVALID_HANDLE_VALUE;
+        plat::FileHandle h{};
         for (int k = 0; k < tries; k++) {
-            if (k) Sleep(50);
-            h = CreateFileW(widen(opt.usage_path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) break;
-            const DWORD e = GetLastError();
-            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return U_NONE;
-            *why_not = strf("it cannot be opened (error %lu)", e);
+            if (k) plat::sleep_ms(50);
+            plat::OpenError oe = plat::OpenError::Ok;
+            uint32_t se = 0;
+            h = plat::open_file(opt.usage_path, plat::OPEN_READ | plat::OPEN_EXISTING, &oe, &se);
+            if (h) break;
+            if (oe == plat::OpenError::NotFound) return U_NONE;
+            *why_not = strf("it cannot be opened (error %u)", se);
         }
-        if (h == INVALID_HANDLE_VALUE) return U_BUSY;
+        if (!h) return U_BUSY;
         UsageHeader hd;
-        DWORD got = 0;
+        uint32_t got = 0;
         const size_t want = total.size() * sizeof(u64);
         std::vector<u64>&t = u.t, &cv = u.cv;
         t.assign(total.size(), 0);
         cv.assign(total.size(), 0);
         u64& ncv = u.ncv;
         const char* why = nullptr;
-        LARGE_INTEGER sz;
-        if (!GetFileSizeEx(h, &sz)) why = "cannot query the file size";
-        else if (!ReadFile(h, &hd, sizeof hd, &got, nullptr) || got != sizeof hd) why = "cannot read the header";
+        u64 sz = 0;
+        if (!plat::file_size(h, &sz)) why = "cannot query the file size";
+        else if (plat::read_sync(h, &hd, (uint32_t)sizeof hd, &got) != plat::IoStatus::Ok || got != sizeof hd) why = "cannot read the header";
         else if (memcmp(hd.magic, "NCUSAGE1", 8) != 0 || (hd.version != 1 && hd.version != 2)) why = "not a usage file of a known version (1, 2)";
-        else if ((u64)sz.QuadPart != sizeof hd + want * (hd.version == 2 ? 2 : 1) + (hd.version == 2 ? 8 : 0)) why = "unexpected file size";
+        else if (sz != sizeof hd + want * (hd.version == 2 ? 2 : 1) + (hd.version == 2 ? 8 : 0)) why = "unexpected file size";
         else if (hd.n_ord != (u32)n_ord_all || hd.n_experts != (u32)n_exp) why = "different number of experts";
         else if (hd.ident != ident) why = "written for a different checkpoint";
-        else if (!ReadFile(h, t.data(), (DWORD)want, &got, nullptr) || got != want) why = "cannot read the counts";
-        else if (hd.version == 2 && ((!ReadFile(h, cv.data(), (DWORD)want, &got, nullptr) || got != want) ||
-                                     (!ReadFile(h, &ncv, 8, &got, nullptr) || got != 8))) why = "cannot read the conversation counts";
-        CloseHandle(h);
+        else if (plat::read_sync(h, t.data(), (uint32_t)want, &got) != plat::IoStatus::Ok || got != want) why = "cannot read the counts";
+        else if (hd.version == 2 && ((plat::read_sync(h, cv.data(), (uint32_t)want, &got) != plat::IoStatus::Ok || got != want) ||
+                                     (plat::read_sync(h, &ncv, 8, &got) != plat::IoStatus::Ok || got != 8))) why = "cannot read the conversation counts";
+        plat::close_file(h);
         u.version = hd.version;
         if (why) *why_not = why;
         return why ? U_OTHER : U_OK;
@@ -1207,104 +1014,89 @@ struct Tiers::Impl {
 
     // ------------------------------------------------------------------------------------------ memory
     void pin_memory() {
-        HANDLE proc = GetCurrentProcess();
         const size_t need = arena_bytes + stage_total;
         if (opt.lock_memory && need) {
-            SIZE_T mn = 0, mx = 0;
-            if (!opt.debug_no_ws_grow && GetProcessWorkingSetSize(proc, &mn, &mx)) {
-                ws_min0 = mn; ws_max0 = mx;
-                // The quota is what the system refuses FIRST when physical memory is short (the request is a
-                // guarantee of resident pages): a shrink fallback that only covered a VirtualLock failing inside the
-                // arena would still end, on a refused quota, in the pageable arena whose every page is touched. With
-                // lock_fallback_shrink the request is stepped down (arena part * 7/8, never below step_k records) until the
-                // system grants it; VirtualLock then stops at the quota and the pinned prefix becomes the arena (below).
+            const plat::WorkingSetState ws = plat::query_working_set();
+            if (!opt.debug_no_ws_grow && ws.valid) {
+                ws_min0 = ws.min_bytes; ws_max0 = ws.max_bytes;
                 const size_t floor_bytes = stage_total + std::min(arena_bytes, (size_t)step_k * stride);
                 size_t ask = need;
-                DWORD qerr = 0;
+                uint32_t qerr = 0;
                 for (;;) {
-                    const SIZE_T nmn = mn + ask + ((SIZE_T)64 << 20), nmx = std::max<SIZE_T>(mx, nmn + ((SIZE_T)256 << 20));
+                    const size_t nmn = ws.min_bytes + ask + ((size_t)64 << 20), nmx = std::max<size_t>(ws.max_bytes, nmn + ((size_t)256 << 20));
                     const bool refused = opt.debug_ws_limit && ask > stage_total + opt.debug_ws_limit;      // tests only
-                    if (!refused && SetProcessWorkingSetSize(proc, nmn, nmx)) { ws_changed = true; break; }
-                    qerr = refused ? ERROR_WORKING_SET_QUOTA : GetLastError();
+                    if (!refused && plat::set_working_set(nmn, nmx, &qerr)) { ws_changed = true; break; }
+                    if (refused) qerr = 1453u;
                     if (!opt.lock_fallback_shrink || ask <= floor_bytes) break;
                     ask = std::max(floor_bytes, stage_total + (ask - stage_total) / 8 * 7);
                 }
-                if (opt.verbose && !ws_changed) fprintf(stderr, "tiers: warning: SetProcessWorkingSetSize failed (error %lu)\n", qerr);
+                if (opt.verbose && !ws_changed) fprintf(stderr, "tiers: warning: set_working_set failed (error %u)\n", qerr);
                 else if (opt.verbose && ask < need)
-                    fprintf(stderr, "tiers: warning: the system refused a working-set quota for the whole arena (error %lu); %.2f GB granted of %.2f GB\n",
+                    fprintf(stderr, "tiers: warning: the system refused a working-set quota for the whole arena (error %u); %.2f GB granted of %.2f GB\n",
                             qerr, (double)ask / 1073741824.0, (double)need / 1073741824.0);
             }
             // the staging buffers first (small; the reads land there), then the arena
-            std::atomic<DWORD> err{0};
+            std::atomic<uint32_t> err{0};
             bool stage_locked = false;
             if (stage_total) {
-                if (VirtualLock(stage_mem, stage_total)) stage_locked = true;
-                else { const DWORD e = GetLastError(); err.store(e ? e : 1); }
+                uint32_t se = 0;
+                if (plat::vm_lock(stage_mem, stage_total, &se)) stage_locked = true;
+                else err.store(se ? se : 1u);
             }
-            // VirtualLock faults the pages in; do it from several threads (the kernel zeroes ~1.5 GB/s per thread). The chunks
-            // are claimed in order and a failure stops every thread, so what is locked is (almost) a prefix of the arena.
             const size_t chunk = (size_t)32 << 20;
             const size_t nchunks = (arena_bytes + chunk - 1) / chunk;
-            std::vector<u8> got(nchunks, 0);                  // chunks that were locked (each written by one thread)
+            std::vector<u8> got(nchunks, 0);
             std::atomic<size_t> next{0};
             auto job = [&] {
                 for (;;) {
                     const size_t c = next.fetch_add(1);
                     if (c >= nchunks || err.load()) return;
                     const size_t off = c * chunk, len = std::min(chunk, arena_bytes - off);
-                    if (opt.debug_lock_limit && off + len > opt.debug_lock_limit) { err.store(ERROR_WORKING_SET_QUOTA); return; }
-                    if (!VirtualLock(arena + off, len)) { const DWORD e = GetLastError(); err.store(e ? e : 1); return; }
+                    if (opt.debug_lock_limit && off + len > opt.debug_lock_limit) { err.store(1453u); return; }
+                    uint32_t se = 0;
+                    if (!plat::vm_lock(arena + off, len, &se)) { err.store(se ? se : 1u); return; }
                     got[c] = 1;
                 }
             };
             std::vector<std::thread> th;
             const int nt = (int)std::min<size_t>(8, std::max<size_t>(1, nchunks));
             if (!err.load()) {
-                for (int t = 1; t < nt; t++) th.emplace_back([&] { nc_platform_unpin_thread(); job(); });
+                for (int t = 1; t < nt; t++) th.emplace_back([&] { plat::unpin_current_thread(); job(); });
                 job();
                 for (auto& t : th) t.join();
             }
-            // the arena could not be pinned whole: do NOT fall back to touching every page of a pageable
-            // arena (that is exactly when the system is short of memory: the path that froze the machine). Keep the pinned
-            // prefix as a smaller arena if it holds at least step_k records; otherwise stop with a precise message.
-            // ... also when not even the staging buffers could be locked (the quota was refused: stage_locked is
-            // false and no arena chunk was tried): the prefix is then empty and the manager stops (that case must not fall
-            // through to the pageable fallback below, which touches every page).
             if (err.load() && opt.lock_fallback_shrink) {
                 size_t prefix = 0;
                 while (stage_locked && prefix < nchunks && got[prefix]) prefix++;
                 for (size_t c = prefix; c < nchunks; c++)
-                    if (got[c]) { VirtualUnlock(arena + c * chunk, std::min(chunk, arena_bytes - c * chunk)); got[c] = 0; }
-                // the threads lock chunks concurrently, so a quota that runs out leaves holes and the prefix can
-                // be much shorter than what the system granted (t_tier D3: 10 of 120 records kept before this loop, 50 with
-                // it). The chunks beyond the prefix were just given back: lock again IN ORDER until the system refuses.
+                    if (got[c]) { plat::vm_unlock(arena + c * chunk, std::min(chunk, arena_bytes - c * chunk)); got[c] = 0; }
                 while (stage_locked && prefix < nchunks) {
                     const size_t off = prefix * chunk, len = std::min(chunk, arena_bytes - off);
                     if (opt.debug_lock_limit && off + len > opt.debug_lock_limit) break;
-                    if (!VirtualLock(arena + off, len)) break;
+                    if (!plat::vm_lock(arena + off, len)) break;
                     got[prefix++] = 1;
                 }
                 const size_t pbytes = std::min(arena_bytes, prefix * chunk);
-                int n_new = 0;                                   // the slots that end inside the pinned prefix
+                int n_new = 0;
                 while (n_new < n_ram && slot_end(n_new) <= pbytes) n_new++;
                 if (n_new < step_k) {
-                    for (size_t c = 0; c < prefix; c++) VirtualUnlock(arena + c * chunk, std::min(chunk, arena_bytes - c * chunk));
-                    if (stage_locked) VirtualUnlock(stage_mem, stage_total);
-                    if (ws_changed) { SetProcessWorkingSetSize(proc, ws_min0, ws_max0); ws_changed = false; }
-                    const DWORD e = err.load();
+                    for (size_t c = 0; c < prefix; c++) plat::vm_unlock(arena + c * chunk, std::min(chunk, arena_bytes - c * chunk));
+                    if (stage_locked) plat::vm_unlock(stage_mem, stage_total);
+                    if (ws_changed) { plat::set_working_set(ws_min0, ws_max0); ws_changed = false; }
+                    const uint32_t e = err.load();
                     if (pbytes == 0)
-                        die("tiers: cannot pin the RAM arena: %.2f GB requested and nothing could be locked in physical memory (VirtualLock error %lu: "
+                        die("tiers: cannot pin the RAM arena: %.2f GB requested and nothing could be locked in physical memory (vm_lock error %u: "
                             "not enough free physical memory, or the working-set quota was refused). Free some memory or run with a much smaller "
                             "--ram-gb; --no-lock uses a pageable arena at your own risk", (double)arena_bytes / 1073741824.0, e);
-                    die("tiers: cannot pin the RAM arena: %.2f GB requested, only %.2f GB could be locked (VirtualLock error %lu; not enough free "
+                    die("tiers: cannot pin the RAM arena: %.2f GB requested, only %.2f GB could be locked (vm_lock error %u; not enough free "
                         "physical memory). Run with a smaller --ram-gb (at most about %.1f GB now), or --no-lock to use a pageable arena at your own risk",
                         (double)arena_bytes / 1073741824.0, (double)pbytes / 1073741824.0, e, (double)pbytes / 1073741824.0 * 0.9);
                 }
                 const size_t keep = slot_end(n_new - 1);
                 const size_t keep_pages = (keep + 4095) & ~(size_t)4095;
-                if (keep_pages < arena_bytes) VirtualFree(arena + keep_pages, arena_bytes - keep_pages, MEM_DECOMMIT);
+                if (keep_pages < arena_bytes) plat::vm_decommit(arena + keep_pages, arena_bytes - keep_pages);
                 if (opt.verbose)
-                    fprintf(stderr, "tiers: warning: only %.2f GB of the %.2f GB RAM arena could be pinned (VirtualLock error %lu): the arena is reduced "
+                    fprintf(stderr, "tiers: warning: only %.2f GB of the %.2f GB RAM arena could be pinned (vm_lock error %u): the arena is reduced "
                             "to %d records (%.2f GB) instead of %d\n", (double)pbytes / 1073741824.0, (double)arena_bytes / 1073741824.0, err.load(), n_new,
                             (double)keep / 1073741824.0, n_ram);
                 st.arena_reduced = (u64)(n_ram - n_new);
@@ -1315,17 +1107,15 @@ struct Tiers::Impl {
             }
             if (err.load()) {
                 if (opt.verbose)
-                    fprintf(stderr, "tiers: warning: cannot pin %.2f GB in physical memory (VirtualLock error %lu); the arena stays pageable\n",
+                    fprintf(stderr, "tiers: warning: cannot pin %.2f GB in physical memory (vm_lock error %u); the arena stays pageable\n",
                             (double)need / 1073741824.0, err.load());
-                // undo exactly what was locked, and give the working-set quota back
                 for (size_t c = 0; c < nchunks; c++)
-                    if (got[c]) VirtualUnlock(arena + c * chunk, std::min(chunk, arena_bytes - c * chunk));
-                if (stage_locked) VirtualUnlock(stage_mem, stage_total);
-                if (ws_changed) { SetProcessWorkingSetSize(proc, ws_min0, ws_max0); ws_changed = false; }
+                    if (got[c]) plat::vm_unlock(arena + c * chunk, std::min(chunk, arena_bytes - c * chunk));
+                if (stage_locked) plat::vm_unlock(stage_mem, stage_total);
+                if (ws_changed) { plat::set_working_set(ws_min0, ws_max0); ws_changed = false; }
             } else locked = true;
         }
         if (!locked) {
-            // make the arena resident anyway: a first-touch fault per 4 KB inside a conversion costs more than the conversion
             const size_t chunk = (size_t)32 << 20;
             const size_t nchunks = (arena_bytes + chunk - 1) / chunk;
             std::atomic<size_t> next{0};
@@ -1339,7 +1129,7 @@ struct Tiers::Impl {
             };
             std::vector<std::thread> th;
             const int nt = (int)std::min<size_t>(8, std::max<size_t>(1, nchunks));
-            for (int t = 1; t < nt; t++) th.emplace_back([&] { nc_platform_unpin_thread(); job(); });
+            for (int t = 1; t < nt; t++) th.emplace_back([&] { plat::unpin_current_thread(); job(); });
             job();
             for (auto& t : th) t.join();
             for (size_t p = 0; p < stage_total; p += 4096) stage_mem[p] = 0;
@@ -1444,13 +1234,12 @@ struct Tiers::Impl {
         j->work = work;
         j->done.store(0, std::memory_order_relaxed);
         j->bad = 0;
-        memset(&j->ov, 0, sizeof j->ov);
-        if (!PostQueuedCompletionStatus(iocp, 0, KEY_PROMO, &j->ov)) promo_work(j);      // cannot post: do it here
+        if (!ioq->post_user(KEY_PROMO, j)) promo_work(j);      // cannot post: do it here
     }
     // spin (with a yield) until the posted work is complete; only for drains and the rare settle in begin()
     static void promo_join(Promo* j) {
         for (int i = 0; !j->done.load(std::memory_order_acquire); i++) {
-            if (i < 4096) _mm_pause(); else SwitchToThread();
+            if (i < 4096) _mm_pause(); else plat::yield_thread();
         }
     }
     Promo* promo_alloc() {
@@ -1628,7 +1417,6 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     if (opt.prefetch_inflight < 1 || opt.prefetch_inflight > 8) die("Tiers: prefetch_inflight = %d out of range [1, 8]", opt.prefetch_inflight);
     if (opt.prefetch_queue < 1 || opt.prefetch_queue > 256) die("Tiers: prefetch_queue = %d out of range [1, 256]", opt.prefetch_queue);
     if (opt.miss_split < 1 || opt.miss_split > MAX_SPLIT) die("Tiers: miss_split = %d out of range [1, %d]", opt.miss_split, MAX_SPLIT);
-    if (opt.expfile_spot < 0 || opt.expfile_spot > 1000) die("Tiers: expfile_spot = %d out of range [0, 1000]", opt.expfile_spot);
 
     // ---- VRAM tier
     I.n_vram = slab ? opt.vram_slots : 0;
@@ -1665,45 +1453,6 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
         I.ident = id;
     }
 
-    // ---- the expert-record file (docs/EXPFILE.md). Opened before the arena: with the file the arena stride is the
-    // record rounded up to a sector, so that a record is read straight into its slot (Nano: 3,342,336 = 816 sectors, the
-    // same stride as without). Never fatal: any refusal leaves the file closed and the shards are read as before.
-    if (!opt.expfile_path.empty() && !I.ncx_only) {
-        I.xf_path = opt.expfile_path;
-        std::string why;
-        Timer xt;
-        // the identity WITH its content part (three experts of ordinal 0, read from the shards), computed by the
-        // replica in expfile.cpp; its layout part must be the one computed just above
-        const expfile::Identity xi = expfile::checkpoint_identity(ck);
-        if (xi.layout != I.ident) why = "internal: the identity replica of expfile.cpp differs from the tier manager's";
-        else {
-            I.ident = xi.full;
-            I.content_done = true;
-            expfile::Expect w;
-            w.ident = I.ident;
-            w.ident_has_content = true;
-            w.n_ord = (u32)I.n_ord;
-            w.n_experts = (u32)I.n_exp;
-            w.latent = (u32)c.latent;
-            w.hidden = (u32)c.exp_hidden;
-            w.record_bytes = I.rec;
-            w.layout_version = expfile::RECORD_LAYOUT_VERSION;
-            w.layout_probe = expfile::layout_probe(cpu);
-            const u64 seed = opt.expfile_spot_seed ? opt.expfile_spot_seed : (u64)qpc();
-            if (I.xf.open(opt.expfile_path, w, &why)) {
-                if (I.xf.read_bytes() != ((I.rec + SECTOR - 1) & ~(SECTOR - 1))) why = "internal: unexpected record stride";
-                else if (!I.xf.spot_check(opt.expfile_spot, seed, &why)) why = "spot check: " + why;
-                if (!why.empty()) I.xf.close();
-            }
-        }
-        if (I.xf.is_open()) {
-            I.stride = (size_t)I.xf.read_bytes();
-            I.xf_status = strf("expert file %s in use: %llu records (layout v%u, checkpoint identity %016llx), %d records checked (%.1f ms); "
-                               "misses are read straight into the RAM arena", opt.expfile_path.c_str(), (unsigned long long)I.xf.header().n_records,
-                               I.xf.header().layout_version, (unsigned long long)I.ident, opt.expfile_spot + 2, xt.ms());
-        } else
-            I.xf_status = strf("expert file %s not used: %s; experts are read from the checkpoint shards", opt.expfile_path.c_str(), why.c_str());
-    }
     // ---- the compact file (tier.h "COMPACT ARENA"): opened before the arena, whose stride it decides. Never fatal: any
     // refusal leaves the arena raw, i.e. the engine exactly as without it.
     const std::string eff_xf2_path = !opt.expfile2_path.empty() ? opt.expfile2_path : (I.ncx_only ? ck.ncx_expfile2_path : std::string());
@@ -1716,9 +1465,9 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
         else if (I.rec != cx::RAW_BYTES) why = "the checkpoint's expert records are not of the compact layout's size";
         else if (opt.expfile2_spot < 0 || opt.expfile2_spot > 1000) die("Tiers: expfile2_spot = %d out of range [0, 1000]", opt.expfile2_spot);
         else {
-            if (!I.content_done && !I.ncx_only) {                // the identity WITH its content part, as for the version-1 file
-                const expfile::Identity xi = expfile::checkpoint_identity(ck);
-                if (xi.layout != I.ident) why = "internal: the identity replica of expfile.cpp differs from the tier manager's";
+            if (!I.content_done && !I.ncx_only) {
+                const expfile2::Identity xi = expfile2::checkpoint_identity(ck);
+                if (xi.layout != I.ident) why = "internal: the identity replica of expfile2.cpp differs from the tier manager's";
                 else { I.ident = xi.full; I.content_done = true; }
             }
             if (why.empty()) {
@@ -1732,18 +1481,17 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
                 w.raw_record_bytes = I.rec;
                 w.layout_version = cx::LAYOUT_VERSION;
                 w.layout_probe = expfile2::compact_probe();
-                const u64 seed = opt.expfile_spot_seed ? opt.expfile_spot_seed : (u64)qpc();
+                const u64 seed = opt.expfile2_spot_seed ? opt.expfile2_spot_seed : (u64)qpc();
                 if (I.xf2.open(eff_xf2_path, w, &why)) {
                     if (I.ncx_only && I.ident == 0) {
                         I.ident = I.xf2.header().ident_full;
                         I.content_done = true;
                     }
                     for (int g = 0; g < I.n; g++) slot2 = std::max<size_t>(slot2, I.xf2.read_bytes(g));     // the managed ordinals' largest
-                    FILE_STORAGE_INFO si;
+                    const uint32_t sec_sz = plat::storage_sector_size(I.xf2.handle());
                     if (!I.xf2.spot_check(opt.expfile2_spot, seed, &why)) why = "spot check: " + why;
-                    else if (GetFileInformationByHandleEx((HANDLE)I.xf2.handle(), FileStorageInfo, &si, sizeof si) &&
-                             (si.LogicalBytesPerSector == 0 || SECTOR % si.LogicalBytesPerSector != 0))
-                        why = strf("its volume has %lu-byte logical sectors", si.LogicalBytesPerSector);
+                    else if (sec_sz != 0 && SECTOR % sec_sz != 0)
+                        why = strf("its volume has %u-byte logical sectors", sec_sz);
                     else if (slot2 == 0 || slot2 % SECTOR || slot2 > I.stage_one_bytes()) why = "internal: unexpected compact record size";
                     if (!why.empty()) I.xf2.close();
                 }
@@ -1793,26 +1541,23 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
                 l += strf("%s%d of %zu", k ? ", " : "", (int)std::count(I.scls.begin(), I.scls.end(), (u8)k), I.csize[k]);
             fprintf(stderr, "tiers: RAM arena in %zu slot sizes: %d records instead of %d (%s bytes)\n", I.csize.size(), I.n_ram, one, l.c_str());
         }
-        DWORD e = ERROR_COMMITMENT_LIMIT;
+        uint32_t e = 12u;
         if (!opt.debug_commit_limit || I.arena_bytes <= opt.debug_commit_limit) {
-            I.arena = (u8*)VirtualAlloc(nullptr, I.arena_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            e = GetLastError();
+            I.arena = (u8*)plat::vm_alloc(I.arena_bytes, &e);
         }
         if (I.arena) {
-            if (tries) fprintf(stderr, "warning: Windows gives this program less memory than there is free RAM: %.1f GB for the experts in RAM instead of %.1f GB, answers are slower. The page file "
-                                       "is off or too small: let Windows manage its size, or set at least 16 GB\n", (double)I.arena_bytes / 1073741824.0, (double)opt.ram_bytes / 1073741824.0);
+            I.arena_alloc_bytes = I.arena_bytes;
+            if (tries) fprintf(stderr, "warning: OS granted less memory than requested: %.1f GB for the experts in RAM instead of %.1f GB, answers may be slower\n",
+                               (double)I.arena_bytes / 1073741824.0, (double)opt.ram_bytes / 1073741824.0);
             break;
         }
-        // RAM + page file, less what every program has reserved (this one's VRAM counts too), may be less than the free RAM:
-        // 4 GB of it are left for the rest of the engine, then an eighth less each time
-        MEMORYSTATUSEX ms;
-        ms.dwLength = sizeof ms;
-        const u64 left = GlobalMemoryStatusEx(&ms) ? ms.ullAvailPageFile : 0, keep = 4ull << 30;
+        plat::SystemMemory sm{};
+        const u64 left = plat::query_system_memory(&sm) ? sm.avail_commit : 0, keep = 4ull << 30;
         size_t next = I.arena_bytes / 8 * 7;
         if (!opt.debug_commit_limit && left > keep) next = std::min<size_t>(next, (size_t)(left - keep));
-        if ((e != ERROR_COMMITMENT_LIMIT && e != ERROR_NOT_ENOUGH_MEMORY) || next / I.stride < (size_t)I.step_k || (!opt.debug_commit_limit && left <= keep))
-            die("Tiers: cannot allocate the RAM arena (%.2f GB, error %lu): Windows can give all programs together only %.1f GB more. Turn the page file on "
-                "(at least 16 GB), close programs, or give a smaller --ram-gb", (double)I.arena_bytes / 1073741824.0, e, (double)left / 1073741824.0);
+        if (next / I.stride < (size_t)I.step_k || (!opt.debug_commit_limit && left <= keep))
+            die("Tiers: cannot allocate the RAM arena (%.2f GB, error %u): system has %.1f GB commit available; give a smaller --ram-gb",
+                (double)I.arena_bytes / 1073741824.0, e, (double)left / 1073741824.0);
         ram = next;
         I.csize.clear(); I.gcls.clear(); I.scls.clear(); I.soff.clear();
         I.n_ram = (int)(ram / I.stride);
@@ -1828,15 +1573,21 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     // ---- staging buffers + requests (a step may need top_k requests while prefetch_inflight speculative ones are allocated)
     // and as many more for each further row: what is left beyond a step of only misses is what refill_vram may have in flight
     const int nreq = std::max(opt.load_inflight, I.top_k + opt.prefetch_inflight) + (I.step_k - I.top_k);
-    I.stage_one = I.stage_one_bytes();      // holds a raw record read from a shard (with its skew), a version-1 or a compact record
+    I.stage_one = I.stage_one_bytes();      // holds a raw record read from a shard (with its skew) or a compact record
     I.stage_total = I.stage_one * (size_t)nreq;
-    I.stage_mem = (u8*)VirtualAlloc(nullptr, I.stage_total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!I.stage_mem) die("Tiers: cannot allocate the staging buffers (%zu bytes, error %lu)", I.stage_total, GetLastError());
-    I.reqs.resize((size_t)nreq);
-    for (int i = nreq - 1; i >= 0; i--) {
-        I.reqs[(size_t)i].stage = I.stage_mem + (size_t)i * I.stage_one;
-        I.req_free.push_back(i);
+    {
+        uint32_t se = 0;
+        I.stage_mem = (u8*)plat::vm_alloc(I.stage_total, &se);
+        if (!I.stage_mem) die("Tiers: cannot allocate the staging buffers (%zu bytes, error %u)", I.stage_total, se);
     }
+    I.reqs.reserve((size_t)nreq);
+    for (int i = 0; i < nreq; i++) {
+        auto q = std::make_unique<Req>();
+        q->idx = i;
+        q->stage = I.stage_mem + (size_t)i * I.stage_one;
+        I.reqs.push_back(std::move(q));
+    }
+    for (int i = nreq - 1; i >= 0; i--) I.req_free.push_back(i);
     I.pin_memory();
     if ((int)I.ram_owner.size() != I.n_ram) {              // the arena was reduced to what could be pinned
         I.ram_owner.assign((size_t)I.n_ram, -1);
@@ -1849,52 +1600,32 @@ Tiers::Tiers(const Checkpoint& ck, gpu::ExpertSlab* slab, CpuExperts& cpu, const
     }
     I.ztmp.resize((size_t)I.latent);
 
-    // ---- unbuffered handles, completion port, I/O threads
-    I.iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, (DWORD)opt.io_threads);
-    if (!I.iocp) die("Tiers: CreateIoCompletionPort failed (error %lu)", GetLastError());
-    I.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!I.ev) die("Tiers: CreateEvent failed (error %lu)", GetLastError());
+    // ---- unbuffered handles, async I/O queue, I/O threads
+    I.ioq = std::make_unique<plat::AsyncIoQueue>(512u, (uint32_t)opt.io_threads);
+    if (!I.ioq || !I.ioq->is_valid()) die("Tiers: AsyncIoQueue initialization failed");
     for (int s = 0; s < ck.n_shards(); s++) {
         const std::string& path = ck.shard_path(s);
-        HANDLE h = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-        if (h == INVALID_HANDLE_VALUE) die("Tiers: cannot open %s for unbuffered reads (error %lu)", path.c_str(), GetLastError());
-        FILE_STORAGE_INFO si;
-        if (GetFileInformationByHandleEx(h, FileStorageInfo, &si, sizeof si)) {
-            if (si.LogicalBytesPerSector == 0 || SECTOR % si.LogicalBytesPerSector != 0)
-                die("Tiers: %s lives on a volume with %lu-byte logical sectors; unbuffered reads are issued in units of %llu bytes", path.c_str(),
-                    si.LogicalBytesPerSector, (unsigned long long)SECTOR);
-        } else if (opt.verbose) fprintf(stderr, "tiers: warning: cannot query the sector size of %s (error %lu); assuming it divides 4096\n", path.c_str(), GetLastError());
-        if (!CreateIoCompletionPort(h, I.iocp, KEY_IO, 0)) die("Tiers: cannot bind %s to the completion port (error %lu)", path.c_str(), GetLastError());
+        uint32_t se = 0;
+        plat::FileHandle h = plat::open_file(path, plat::OPEN_READ | plat::OPEN_EXISTING | plat::OPEN_DIRECT | plat::OPEN_ASYNC, nullptr, &se);
+        if (!h) die("Tiers: cannot open %s for unbuffered reads (error %u)", path.c_str(), se);
+        const uint32_t sec_sz = plat::storage_sector_size(h);
+        if (sec_sz != 0 && SECTOR % sec_sz != 0)
+            die("Tiers: %s lives on a volume with %u-byte logical sectors; unbuffered reads are issued in units of %llu bytes", path.c_str(),
+                sec_sz, (unsigned long long)SECTOR);
+        if (!I.ioq->bind_file(h, KEY_IO)) die("Tiers: cannot bind %s to the async I/O queue", path.c_str());
         I.files.push_back(h);
     }
-    if (I.xf.is_open()) {                                      // the file's volume: the same rule as for the shards
-        FILE_STORAGE_INFO si;
-        if (GetFileInformationByHandleEx((HANDLE)I.xf.handle(), FileStorageInfo, &si, sizeof si) &&
-            (si.LogicalBytesPerSector == 0 || SECTOR % si.LogicalBytesPerSector != 0)) {
-            I.xf_status = strf("expert file %s not used: its volume has %lu-byte logical sectors; experts are read from the checkpoint shards",
-                               opt.expfile_path.c_str(), si.LogicalBytesPerSector);
-            I.xf.close();
-        }
-    }
-    if (I.xf.is_open() && !CreateIoCompletionPort((HANDLE)I.xf.handle(), I.iocp, KEY_IO, 0)) {
-        I.xf_status = strf("expert file %s not used: cannot bind it to the completion port (error %lu); experts are read from the checkpoint "
-                           "shards", opt.expfile_path.c_str(), GetLastError());
-        I.xf.close();
-    }
-    if (I.xf2.is_open() && !CreateIoCompletionPort((HANDLE)I.xf2.handle(), I.iocp, KEY_IO, 0)) {
-        // the arena is compact already: its records then come from the version-1 file or the shards, encoded on the I/O threads
-        I.xf2_status = strf("compact file %s not used: cannot bind it to the completion port (error %lu); the arena's compact records are "
-                            "encoded from the version-1 file or the checkpoint shards", opt.expfile2_path.c_str(), GetLastError());
+    if (I.xf2.is_open() && !I.ioq->bind_file(I.xf2.handle(), KEY_IO)) {
+        // the arena is compact already: its records then come from the shards, encoded on the I/O threads
+        I.xf2_status = strf("compact file %s not used: cannot bind it to the async I/O queue; the arena's compact records are "
+                            "encoded from the checkpoint shards", opt.expfile2_path.c_str());
         I.xf2.close();
     }
     I.pf_inflight_built = opt.prefetch_inflight;
     set_prefetch_low_prio(opt.prefetch_low_prio);
-    set_miss_ring(opt.miss_ring);
     set_promote_stream(opt.promote_stream);
-    if (opt.verbose && !I.xf_status.empty()) fprintf(stderr, "tiers: %s\n", I.xf_status.c_str());
     if (opt.verbose && !I.xf2_status.empty()) fprintf(stderr, "tiers: %s\n", I.xf2_status.c_str());
-    for (int t = 0; t < opt.io_threads; t++) I.threads.emplace_back([this] { nc_platform_unpin_thread(); im->worker(); });
+    for (int t = 0; t < opt.io_threads; t++) I.threads.emplace_back([this] { plat::unpin_current_thread(); im->worker(); });
 
     // ---- usage statistics (needs the I/O path: the identity of the checkpoint includes a content hash)
     if (!opt.usage_path.empty() || !opt.topics_path.empty()) {
@@ -1927,23 +1658,21 @@ Tiers::~Tiers() {
     while (I.inflight > 0) {             // drain everything in flight, speculative or not
         Req* l = I.done.exchange(nullptr, std::memory_order_acquire);
         if (!l && I.ready) { l = I.ready; I.ready = nullptr; }
-        if (!l && I.ring_out > 0) { I.ring_drain(); l = I.done.exchange(nullptr, std::memory_order_acquire); }
-        if (!l) { WaitForSingleObject(I.ev, 50); continue; }
+        if (!l) { I.ev.wait(50); continue; }
         for (Req* q = l; q;) { Req* nx = q->next; I.release(q); q = nx; }
     }
-    for (size_t t = 0; t < I.threads.size(); t++) PostQueuedCompletionStatus(I.iocp, 0, KEY_QUIT, nullptr);
+    if (I.ioq) {
+        for (size_t t = 0; t < I.threads.size(); t++) I.ioq->post_user(KEY_QUIT, nullptr);
+    }
     for (auto& t : I.threads) t.join();
-    I.ring_close();                      // before the arena it has registered
+    I.ioq.reset();
     if (I.pstream) gpu::stream_destroy(I.pstream);
     if (I.pstream_ev) gpu::event_destroy(I.pstream_ev);
-    for (HANDLE h : I.files) CloseHandle(h);
-    if (I.low_xf) CloseHandle(I.low_xf);
-    if (I.low_xf2) CloseHandle(I.low_xf2);
-    if (I.iocp) CloseHandle(I.iocp);
-    if (I.ev) CloseHandle(I.ev);
-    if (I.arena) VirtualFree(I.arena, 0, MEM_RELEASE);
-    if (I.stage_mem) VirtualFree(I.stage_mem, 0, MEM_RELEASE);
-    if (I.ws_changed) SetProcessWorkingSetSize(GetCurrentProcess(), I.ws_min0, I.ws_max0);
+    for (plat::FileHandle& h : I.files) plat::close_file(h);
+    plat::close_file(I.low_xf2);
+    if (I.arena) plat::vm_free(I.arena, I.arena_alloc_bytes);
+    if (I.stage_mem) plat::vm_free(I.stage_mem, I.stage_total);
+    if (I.ws_changed) plat::set_working_set(I.ws_min0, I.ws_max0);
     for (u8* p : I.scratch) if (p) aligned_free(p);
     for (auto& j : I.vjobs) aligned_free(j->buf);       // every job completed inside shrink_vram
     delete im;
@@ -2000,12 +1729,10 @@ void Tiers::load_initial() {
         I.ram_free.clear();
         for (int s = I.n_ram - 1; s >= 0; s--) if (!taken[(size_t)s]) I.ram_free.push_back(s);
     }
-    // with the expert file, its targets (all RAM targets; the VRAM ones too with expfile_vram) are read in file order
+    // with the compact file, its targets (all RAM targets; the VRAM ones too with expfile2_vram) are read in file order
     // (ascending g); shard targets in shard order. Requests alternate between the two lists in proportion to their sizes.
-    const bool xf_on = I.xf_active(), xf2_on = I.cx && I.xf2_active();
-    // a target read from one of the files (the compact file for the RAM targets of a compact arena, else the version-1 file;
-    // the VRAM targets from the version-1 file, else the compact file)
-    auto from_xf = [&](const Target& t) { return t.kind == K_RAM ? (xf_on || xf2_on) : (I.opt.expfile_vram && (xf_on || I.xf2_active())); };
+    const bool xf2_on = I.cx && I.xf2_active();
+    auto from_xf = [&](const Target& t) { return t.kind == K_RAM ? xf2_on : (I.opt.expfile2_vram && I.xf2_active()); };
     std::sort(tg.begin(), tg.end(), [&](const Target& a, const Target& b) {
         const bool fa = from_xf(a), fb = from_xf(b);
         if (fa != fb) return fa;
@@ -2029,10 +1756,11 @@ void Tiers::load_initial() {
             tg.swap(m);
         }
     }
-    const bool need_cbuf = (xf_on || I.xf2_active()) && I.opt.expfile_vram && nv > 0;
+    const bool need_cbuf = I.xf2_active() && I.opt.expfile2_vram && nv > 0;
     if (need_cbuf) {
-        I.cbuf_mem = (u8*)VirtualAlloc(nullptr, I.reqs.size() * I.rec, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!I.cbuf_mem) die("Tiers::load_initial: cannot allocate %zu bytes of conversion buffers", I.reqs.size() * I.rec);
+        I.cbuf_bytes = I.reqs.size() * I.rec;
+        I.cbuf_mem = (u8*)plat::vm_alloc(I.cbuf_bytes);
+        if (!I.cbuf_mem) die("Tiers::load_initial: cannot allocate %zu bytes of conversion buffers", I.cbuf_bytes);
     }
     I.in_load = true;
     I.vram_free.clear();
@@ -2048,15 +1776,14 @@ void Tiers::load_initial() {
     while (finished < total) {
         while (I.inflight < window && next < total) {
             const Target& t = tg[next];
-            Req* q = I.alloc_req(t.g, t.kind, t.slot, (int)next, true, t.kind == K_RAM || I.opt.expfile_vram);
-            if ((q->xf || q->x2) && q->kind == K_RAW) q->cbuf = I.cbuf_mem + (size_t)(q - I.reqs.data()) * I.rec;
+            Req* q = I.alloc_req(t.g, t.kind, t.slot, (int)next, true, t.kind == K_RAM || I.opt.expfile2_vram);
+            if (q->x2 && q->kind == K_RAW) q->cbuf = I.cbuf_mem + (size_t)q->idx * I.rec;
             I.start_real(q);
             next++;
         }
         for (Req* q = I.wait_done(); q;) {
             Req* nx = q->next;
             const int g = q->g;
-            if (q->xf) I.st.load_xf++;
             if (q->x2) I.st.load_xf2++;
             if (q->kind == K_RAW) {
                 gpu::slab_upload(I.slab, q->slot, q->canon);
@@ -2086,11 +1813,11 @@ void Tiers::load_initial() {
     I.st.ms_wait = wait0;
     I.in_load = false;
     if (I.slab) gpu::slab_turn(I.slab);
-    if (I.cbuf_mem) { VirtualFree(I.cbuf_mem, 0, MEM_RELEASE); I.cbuf_mem = nullptr; }
+    if (I.cbuf_mem) { plat::vm_free(I.cbuf_mem, I.cbuf_bytes); I.cbuf_mem = nullptr; I.cbuf_bytes = 0; }
     if (I.opt.verbose)
-        fprintf(stderr, "\rtiers: %d experts in VRAM, %d in RAM (%s%s), %d on SSD; %.2f GB read in %.2f s (%.0f MB/s; %llu from the expert file, %llu from "
+        fprintf(stderr, "\rtiers: %d experts in VRAM, %d in RAM (%s%s), %d on SSD; %.2f GB read in %.2f s (%.0f MB/s; %llu from "
                         "the compact file)%s\n", nv, nr, I.locked ? "pinned" : "pageable", I.cx ? ", compact records" : "", I.n - nv - nr,
-                (double)bytes / 1073741824.0, tm.sec(), (double)bytes / 1048576.0 / std::max(1e-9, tm.sec()), (unsigned long long)I.st.load_xf,
+                (double)bytes / 1073741824.0, tm.sec(), (double)bytes / 1048576.0 / std::max(1e-9, tm.sec()),
                 (unsigned long long)I.st.load_xf2,
                 I.usage_ok ? (I.conv_placed ? strf(", placement from the usage file (v%u) by conversations (%llu recorded), then uses", I.usage_version,
                                                          (unsigned long long)I.n_conv).c_str()
@@ -2273,7 +2000,6 @@ void Tiers::begin_impl(int moe_ord, const int* ids, const f32* weights, int k, s
         // and with miss_split > 1 its read FROM THE EXPERT FILE is issued as that many concurrent pieces
         const bool alone = n_new == 1 && I.io_infl.load(std::memory_order_acquire) == 0;
         I.st.miss_steps++;
-        bool ring_used = false;
         size_t j = 0;
         for (size_t i = 0; i < I.miss.size(); i++) {
             Impl::Miss& m = I.miss[i];
@@ -2283,16 +2009,12 @@ void Tiers::begin_impl(int moe_ord, const int* ids, const f32* weights, int k, s
             I.ram_pf[(size_t)m.slot] = 0;
             I.ram_pin[(size_t)m.slot] = I.epoch;
             Req* q = I.alloc_req(m.g, K_RAM, m.slot, (int)i, I.opt.miss_streaming);
-            // only a read of the expert FILE is split: the same split of a shard read costs 2.2 ms instead of
-            // 0.84 ms per lone miss (tier.h "SPLIT READS"), which made a run without the file 20 % slower
             q->alone = alone;
-            if ((alone && (q->xf || q->x2 || I.opt.miss_split_shards)) || (I.opt.miss_split_all && q->x2)) q->nparts = I.opt.miss_split;
-            if (I.ring_use(q)) { I.ring_queue(q); ring_used = true; }
-            else I.start_real(q);
+            if ((alone && (q->x2 || I.opt.miss_split_shards)) || (I.opt.miss_split_all && q->x2)) q->nparts = I.opt.miss_split;
+            I.start_real(q);
             I.real_out++;
             I.st.bytes_read += q->len;
         }
-        if (ring_used) I.ring_submit();
     }
     I.pump();                                               // no miss in this step: the SSD is free for queued predictions
     I.open = true;
@@ -2422,7 +2144,7 @@ void Tiers::finish_y_(const f32* r, const f32* r1, f32* y) {
         else I.eval_rows(r, I.ev_rec.data(), (int)I.ev_rec.size(), I.ev_out.data());
         I.st.ms_eval += ticks_ms(qpc() - e0);
     }
-    if (I.opt.debug_miss_delay_ms > 0 && !I.miss.empty()) Sleep((DWORD)I.opt.debug_miss_delay_ms);
+    if (I.opt.debug_miss_delay_ms > 0 && !I.miss.empty()) plat::sleep_ms((uint32_t)I.opt.debug_miss_delay_ms);
     size_t remaining = I.miss.size();
     while (remaining) {
         I.warm_go();                                        // the helpers have nothing to do until a read ends
@@ -2701,30 +2423,26 @@ void Tiers::prefetch_wait() {
         I.collect();
         I.pump();
         if (I.spec_out == 0 && I.back_out == 0 && I.specq.empty()) return;
-        WaitForSingleObject(I.ev, 1);
+        I.ev.wait(1);
     }
 }
 
 void Tiers::set_prefetch_low_prio(bool on) {
     Impl& I = *im;
     I.opt.prefetch_low_prio = on;
-    if (!on || I.low_xf || I.low_xf2) return;
-    // a second handle per expert file, with the low I/O priority hint, bound to the same port: speculative reads only
-    auto low = [&](void* h0, const char* what) -> HANDLE {
-        HANDLE h = ReOpenFile((HANDLE)h0, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
-        if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "tiers: --pf-prio low: cannot reopen the %s (error %lu)\n", what, GetLastError()); return nullptr; }
-        alignas(8) FILE_IO_PRIORITY_HINT_INFO pi;              // the call fails (error 998) on a structure that is not 8-byte aligned
-        pi.PriorityHint = IoPriorityHintLow;
-        if (!SetFileInformationByHandle(h, FileIoPriorityHintInfo, &pi, sizeof pi) || !CreateIoCompletionPort(h, I.iocp, KEY_IO, 0)) {
-            fprintf(stderr, "tiers: --pf-prio low: cannot set up the %s (error %lu)\n", what, GetLastError());
-            CloseHandle(h);
-            return nullptr;
+    if (!on || I.low_xf2) return;
+    if (I.xf2.is_open()) {
+        uint32_t se = 0;
+        plat::FileHandle h = plat::reopen_file(I.xf2.handle(), plat::OPEN_READ | plat::OPEN_DIRECT | plat::OPEN_ASYNC, &se);
+        if (!h) { fprintf(stderr, "tiers: --pf-prio low: cannot reopen the compact file (error %u)\n", se); return; }
+        if (!plat::set_io_priority_low(h) || !I.ioq->bind_file(h, KEY_IO)) {
+            fprintf(stderr, "tiers: --pf-prio low: cannot set up the compact file\n");
+            plat::close_file(h);
+            return;
         }
-        return h;
-    };
-    if (I.xf.is_open()) I.low_xf = low(I.xf.handle(), "expert file");
-    if (I.xf2.is_open()) I.low_xf2 = low(I.xf2.handle(), "compact file");
-    if (I.opt.verbose && (I.low_xf || I.low_xf2)) fprintf(stderr, "tiers: speculative reads at low I/O priority\n");
+        I.low_xf2 = h;
+    }
+    if (I.opt.verbose && I.low_xf2) fprintf(stderr, "tiers: speculative reads at low I/O priority\n");
 }
 
 void Tiers::set_prefetch_limits(int inflight, int queue) {
@@ -2736,17 +2454,6 @@ void Tiers::set_prefetch_limits(int inflight, int queue) {
 }
 
 void Tiers::set_warm(bool on) { im->opt.warm = on; im->warm_g.clear(); }
-
-void Tiers::set_miss_ring(bool on) {
-    Impl& I = *im;
-    if (I.inflight != 0) die("Tiers::set_miss_ring with reads in flight");
-    I.opt.miss_ring = on;
-    std::string why;
-    if (on && !I.ring_open(&why)) {
-        I.opt.miss_ring = false;
-        if (I.opt.verbose) fprintf(stderr, "tiers: demand reads through the completion port: %s\n", why.c_str());
-    }
-}
 
 void Tiers::set_promote_stream(bool on) {
     Impl& I = *im;
@@ -3330,8 +3037,7 @@ int Tiers::shrink_vram(int keep, bool drop) {
             j->rs = rs;
             j->used = true;
             j->done.store(0, std::memory_order_relaxed);
-            memset(&j->ov, 0, sizeof j->ov);
-            if (!PostQueuedCompletionStatus(I.iocp, 0, KEY_VAC, &j->ov)) I.vac_work(j);
+            if (!I.ioq->post_user(KEY_VAC, j)) I.vac_work(j);
             I.vram_owner[(size_t)vs] = -1;
             continue;
         }
@@ -3444,10 +3150,10 @@ bool Tiers::save_usage(bool fatal) {
     Impl& I = *im;
     if (I.opt.usage_path.empty()) return true;
     // a periodic save must not stop a generation: report the failure once and go on
-    auto fail = [&](const char* what, const std::string& path, DWORD e) {
-        if (fatal) die("Tiers::save_usage: %s %s (error %lu)", what, path.c_str(), e);
+    auto fail = [&](const char* what, const std::string& path, uint32_t e) {
+        if (fatal) die("Tiers::save_usage: %s %s (error %u)", what, path.c_str(), e);
         if (I.opt.verbose && !I.save_warned)
-            fprintf(stderr, "tiers: warning: the usage file was not saved (%s %s, error %lu); the generation goes on, the file is "
+            fprintf(stderr, "tiers: warning: the usage file was not saved (%s %s, error %u); the generation goes on, the file is "
                     "written again at the next save point and at exit\n", what, path.c_str(), e);
         I.save_warned = true;
         return false;
@@ -3461,24 +3167,24 @@ bool Tiers::save_usage(bool fatal) {
     hd.ident = I.ident;
     const std::string tmp = I.opt.usage_path + ".tmp";
     const int tries = fatal ? 20 : 4;                      // a generation waits 0.15 s at most
-    HANDLE h = INVALID_HANDLE_VALUE;
-    for (int k = 0; k < tries && h == INVALID_HANDLE_VALUE; k++) {      // (another nc saves at this moment)
-        if (k) Sleep(50);
-        h = CreateFileW(widen(tmp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE && GetLastError() != ERROR_SHARING_VIOLATION) break;
+    plat::FileHandle h{};
+    uint32_t se = 0;
+    for (int k = 0; k < tries && !h; k++) {                // (another nc saves at this moment)
+        if (k) plat::sleep_ms(50);
+        plat::OpenError oe = plat::OpenError::Ok;
+        h = plat::open_file(tmp, plat::OPEN_WRITE | plat::OPEN_CREATE_ALWAYS | plat::OPEN_EXCLUSIVE, &oe, &se);
+        if (!h && oe != plat::OpenError::Busy) break;
     }
-    if (h == INVALID_HANDLE_VALUE) return fail("cannot create", tmp, GetLastError());
-    // while tmp is open nobody else saves: what the file holds now (another nc may have added to it) + what this run has added.
-    // No file, or one of another checkpoint: this run's own counts, as they are
+    if (!h) return fail("cannot create", tmp, se);
     Impl::UsageCounts now;
     std::string why;
     const Impl::UsageFile r = I.read_usage(now, &why, tries);
     if (r == Impl::U_BUSY) {
-        CloseHandle(h);
-        DeleteFileW(widen(tmp).c_str());
-        return fail("cannot read", I.opt.usage_path, ERROR_SHARING_VIOLATION);
+        plat::close_file(h);
+        plat::remove_file(tmp);
+        return fail("cannot read", I.opt.usage_path, 32u);
     }
-    if (r == Impl::U_OK && I.base.t.empty()) { I.base.t.assign(I.total.size(), 0); I.base.cv = I.base.t; }       // written by another nc since this one started
+    if (r == Impl::U_OK && I.base.t.empty()) { I.base.t.assign(I.total.size(), 0); I.base.cv = I.base.t; }
     const bool merge = r == Impl::U_OK;
     std::vector<u64> ot = I.total, oc = I.conv;
     u64 on = I.n_conv;
@@ -3486,22 +3192,22 @@ bool Tiers::save_usage(bool fatal) {
         for (size_t i = 0; i < ot.size(); i++) { ot[i] = now.t[i] + (ot[i] - I.base.t[i]); oc[i] = now.cv[i] + (oc[i] - I.base.cv[i]); }
         on = now.ncv + (on - I.base.ncv);
     }
-    DWORD put = 0;
-    const DWORD nb = (DWORD)(ot.size() * sizeof(u64));
-    if (!WriteFile(h, &hd, sizeof hd, &put, nullptr) || put != sizeof hd || !WriteFile(h, ot.data(), nb, &put, nullptr) || put != nb ||
-        !WriteFile(h, oc.data(), nb, &put, nullptr) || put != nb || !WriteFile(h, &on, 8, &put, nullptr) || put != 8) {
-        const DWORD e = GetLastError();
-        CloseHandle(h);
-        return fail("write error in", tmp, e);
+    uint32_t put = 0;
+    const uint32_t nb = (uint32_t)(ot.size() * sizeof(u64));
+    if (plat::write_sync(h, &hd, (uint32_t)sizeof hd, &put, &se) != plat::IoStatus::Ok || put != sizeof hd ||
+        plat::write_sync(h, ot.data(), nb, &put, &se) != plat::IoStatus::Ok || put != nb ||
+        plat::write_sync(h, oc.data(), nb, &put, &se) != plat::IoStatus::Ok || put != nb ||
+        plat::write_sync(h, &on, 8, &put, &se) != plat::IoStatus::Ok || put != 8) {
+        plat::close_file(h);
+        return fail("write error in", tmp, se);
     }
-    if (!FlushFileBuffers(h)) {
-        const DWORD e = GetLastError();
-        CloseHandle(h);
-        return fail("cannot flush", tmp, e);
+    if (!plat::flush_file(h)) {
+        plat::close_file(h);
+        return fail("cannot flush", tmp, 1u);
     }
-    CloseHandle(h);
-    if (!MoveFileExW(widen(tmp).c_str(), widen(I.opt.usage_path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        return fail("cannot rename the temporary file to", I.opt.usage_path, GetLastError());
+    plat::close_file(h);
+    if (!plat::replace_file(tmp, I.opt.usage_path, &se))
+        return fail("cannot rename the temporary file to", I.opt.usage_path, se);
     I.base.t = I.total;
     I.base.cv = I.conv;
     I.base.ncv = I.n_conv;
@@ -3513,9 +3219,6 @@ bool Tiers::usage_loaded() const { return im->usage_ok; }
 Tiers::Stats Tiers::stats() const {
     Stats s = im->st;
     // counted by the I/O threads
-    s.xf_fallbacks = im->a_xf_fallbacks.load(std::memory_order_relaxed);
-    s.xf_verified = im->a_xf_verified.load(std::memory_order_relaxed);
-    s.ms_xf_verify = ticks_ms(im->a_xf_verify_ticks.load(std::memory_order_relaxed));
     s.xf2_fallbacks = im->a_xf2_fallbacks.load(std::memory_order_relaxed);
     s.xf2_checked = im->a_xf2_checked.load(std::memory_order_relaxed);
     s.ms_xf2_check = ticks_ms(im->a_xf2_check_ticks.load(std::memory_order_relaxed));
@@ -3529,11 +3232,7 @@ void Tiers::reset_stats() {
     Stats s;
     s.load_experts = im->st.load_experts;
     s.load_bytes = im->st.load_bytes;
-    s.load_xf = im->st.load_xf;
     s.load_xf2 = im->st.load_xf2;
-    im->a_xf_fallbacks.store(0);
-    im->a_xf_verified.store(0);
-    im->a_xf_verify_ticks.store(0);
     im->a_xf2_fallbacks.store(0);
     im->a_xf2_checked.store(0);
     im->a_xf2_check_ticks.store(0);
@@ -3565,12 +3264,12 @@ void Tiers::ram_canonical(int g, u8* dst) const {
         struct TlsCx {
             u8* buf = nullptr;
             size_t cap = 0;
-            ~TlsCx() { if (buf) VirtualFree(buf, 0, MEM_RELEASE); }
+            ~TlsCx() { if (buf) plat::vm_free(buf, cap); }
             u8* get(size_t n) {
                 if (cap < n) {
-                    if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+                    if (buf) plat::vm_free(buf, cap);
                     cap = (n + 65535) & ~(size_t)65535;
-                    buf = (u8*)VirtualAlloc(nullptr, cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                    buf = (u8*)plat::vm_alloc(cap);
                     if (!buf) die("Tiers::ram_canonical: out of memory (%zu bytes)", cap);
                 }
                 return buf;
@@ -3580,7 +3279,7 @@ void Tiers::ram_canonical(int g, u8* dst) const {
         const u32 rbytes = im->xf2.read_bytes(g);
         u8* tmp = tls.get(rbytes);
         u32 got = 0;
-        if (!expfile::read_at(im->xf2.handle(), im->xf2.offset(g), tmp, rbytes, &got) || got < im->xf2.entry(g).length)
+        if (!expfile2::read_at(im->xf2.handle(), im->xf2.offset(g), tmp, rbytes, &got) || got < im->xf2.entry(g).length)
             die("Tiers::ram_canonical: .ncxmodel read of expert %d failed", g);
         cx::to_canonical(tmp, dst);
         return;
@@ -3701,7 +3400,7 @@ struct Tiers::State {
     int last_ord = -1;
     bool pf_any = false, began = false;
     u32 epoch = 0;
-    bool xf_dead = false, xf2_dead = false;
+    bool xf2_dead = false;
 };
 
 std::shared_ptr<const Tiers::State> Tiers::snapshot() const {
@@ -3719,7 +3418,7 @@ std::shared_ptr<const Tiers::State> Tiers::snapshot() const {
     s->vram_owner = I.vram_owner; s->vram_free = I.vram_free;
     s->ram_pf = I.ram_pf; s->ram_pf_rank = I.ram_pf_rank; s->pf_live = I.pf_live; s->pf_fresh = I.pf_fresh; s->dropped_v = I.dropped_v;
     s->nstep = I.nstep; s->last_ord = I.last_ord; s->pf_any = I.pf_any; s->began = I.began; s->epoch = I.epoch;
-    s->xf_dead = I.xf_dead.load(); s->xf2_dead = I.xf2_dead.load();
+    s->xf2_dead = I.xf2_dead.load();
     return s;
 }
 
@@ -3744,7 +3443,7 @@ bool Tiers::state_equal(const State& s, std::string* why) const {
         if (s.pf_live[i].g != I.pf_live[i].g || s.pf_live[i].expire != I.pf_live[i].expire) return no("prefetch protections");
     if (s.dropped_v != I.dropped_v) return no("experts thrown out by promotions");
     if (s.nstep != I.nstep || s.last_ord != I.last_ord || s.pf_any != I.pf_any || s.began != I.began) return no("step counters");
-    if (s.xf_dead != I.xf_dead.load() || s.xf2_dead != I.xf2_dead.load()) return no("expert file state");
+    if (s.xf2_dead != I.xf2_dead.load()) return no("expert file state");
     if (why) why->clear();
     return true;
 }
@@ -3759,8 +3458,8 @@ Tiers::RestoreInfo Tiers::restore(const State& s) {
     if (I.n_vram != s.n_vram)
         die("Tiers::restore: the VRAM tier has %d slots, the snapshot %d (the slab has not grown back to its size)", I.n_vram, s.n_vram);
     if (I.n_ram != s.n_ram || I.n != s.n) die("Tiers::restore: the RAM tier differs from the snapshot's");
-    if (I.xf_dead.load() != s.xf_dead || I.xf2_dead.load() != s.xf2_dead)
-        die("Tiers::restore: an expert file was dropped after a failed read since the snapshot; its reads are no longer those of the snapshot");
+    if (I.xf2_dead.load() != s.xf2_dead)
+        die("Tiers::restore: the compact file was dropped after a failed read since the snapshot; its reads are no longer those of the snapshot");
     // slots whose owner differs: read the snapshot's expert again into place (load_initial's sources and paths)
     struct Target { int g, kind, slot; };
     std::vector<Target> tg;
@@ -3776,8 +3475,8 @@ Tiers::RestoreInfo Tiers::restore(const State& s) {
         if (I.ram_owner[(size_t)q] == g && I.tier[(size_t)g] == RAM && I.slot[(size_t)g] == q) continue;
         tg.push_back({g, K_RAM, q});
     }
-    const bool xf_on = I.xf_active(), xf2_on = I.cx && I.xf2_active();
-    auto from_xf = [&](const Target& t) { return t.kind == K_RAM ? (xf_on || xf2_on) : (I.opt.expfile_vram && (xf_on || I.xf2_active())); };
+    const bool xf2_on = I.cx && I.xf2_active();
+    auto from_xf = [&](const Target& t) { return t.kind == K_RAM ? xf2_on : (I.opt.expfile2_vram && I.xf2_active()); };
     std::sort(tg.begin(), tg.end(), [&](const Target& a, const Target& b) {
         const bool fa = from_xf(a), fb = from_xf(b);
         if (fa != fb) return fa;
@@ -3789,8 +3488,9 @@ Tiers::RestoreInfo Tiers::restore(const State& s) {
     bool need_cbuf = false;
     for (const Target& t : tg) need_cbuf |= t.kind == K_RAW && from_xf(t);
     if (need_cbuf) {
-        I.cbuf_mem = (u8*)VirtualAlloc(nullptr, I.reqs.size() * I.rec, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!I.cbuf_mem) die("Tiers::restore: cannot allocate %zu bytes of conversion buffers", I.reqs.size() * I.rec);
+        I.cbuf_bytes = I.reqs.size() * I.rec;
+        I.cbuf_mem = (u8*)plat::vm_alloc(I.cbuf_bytes);
+        if (!I.cbuf_mem) die("Tiers::restore: cannot allocate %zu bytes of conversion buffers", I.cbuf_bytes);
     }
     I.in_load = true;                                       // file reads not counted as run statistics
     const double wait0 = I.st.ms_wait;
@@ -3799,8 +3499,8 @@ Tiers::RestoreInfo Tiers::restore(const State& s) {
     while (finished < tg.size()) {
         while (I.inflight < window && next < tg.size()) {
             const Target& t = tg[next];
-            Req* q = I.alloc_req(t.g, t.kind, t.slot, (int)next, true, t.kind == K_RAM || I.opt.expfile_vram);
-            if ((q->xf || q->x2) && q->kind == K_RAW) q->cbuf = I.cbuf_mem + (size_t)(q - I.reqs.data()) * I.rec;
+            Req* q = I.alloc_req(t.g, t.kind, t.slot, (int)next, true, t.kind == K_RAM || I.opt.expfile2_vram);
+            if (q->x2 && q->kind == K_RAW) q->cbuf = I.cbuf_mem + (size_t)q->idx * I.rec;
             I.start_real(q);
             next++;
         }
@@ -3820,7 +3520,7 @@ Tiers::RestoreInfo Tiers::restore(const State& s) {
     I.st.ms_wait = wait0;
     I.in_load = false;
     if (I.slab) gpu::slab_turn(I.slab);
-    if (I.cbuf_mem) { VirtualFree(I.cbuf_mem, 0, MEM_RELEASE); I.cbuf_mem = nullptr; }
+    if (I.cbuf_mem) { plat::vm_free(I.cbuf_mem, I.cbuf_bytes); I.cbuf_mem = nullptr; I.cbuf_bytes = 0; }
     // the tables
     I.tier = s.tier; I.slot = s.slot; I.total = s.total; I.conv = s.conv; I.n_conv = s.n_conv;
     I.conv_seen = s.conv_seen; I.conv_open = s.conv_open; I.heat = s.heat; I.use = s.use; I.inc = s.inc;
@@ -3883,12 +3583,8 @@ const ExpertLoc& Tiers::loc_of(int g) const {
 double Tiers::read_bench(const std::vector<int>& gs, int inflight, std::vector<double>* lat_ms, u64* bytes, u8* dst) {
     return im->bench(K_RAW, gs, inflight, lat_ms, bytes, dst);
 }
-double Tiers::read_bench_file(const std::vector<int>& gs, int inflight, std::vector<double>* lat_ms, u64* bytes, u8* dst) {
-    if (!im->xf_active()) die("Tiers::read_bench_file: the expert file is not in use");
-    return im->bench(K_XRAW, gs, inflight, lat_ms, bytes, dst);
-}
 
-// kind K_RAW: canonical bytes from the shards; K_XRAW: records from the expert file
+// kind K_RAW: canonical bytes from the shards
 double Tiers::Impl::bench(int kind, const std::vector<int>& gs, int inflight, std::vector<double>* lat_ms, u64* bytes, u8* dst) {
     Impl& I = *this;
     if (I.pending) die("Tiers::read_bench between begin() and finish()");
@@ -3902,7 +3598,7 @@ double Tiers::Impl::bench(int kind, const std::vector<int>& gs, int inflight, st
         while (I.inflight < window && next < gs.size()) {
             const int g = gs[next];
             if (g < 0 || g >= I.n) die("Tiers::read_bench: expert %d out of range", g);
-            I.issue(g, kind, -1, (int)next, false, kind == K_XRAW);
+            I.issue(g, kind, -1, (int)next, false, false);
             next++;
         }
         for (Req* q = I.wait_done(); q;) {
@@ -3921,17 +3617,12 @@ double Tiers::Impl::bench(int kind, const std::vector<int>& gs, int inflight, st
     return sec;
 }
 
-bool Tiers::expfile_active() const { return im->xf_active(); }
 bool Tiers::compact_arena() const { return im->cx; }
 bool Tiers::expfile2_active() const { return im->xf2_active(); }
 bool Tiers::ncx_only() const { return im->ncx_only; }
 std::string Tiers::expfile2_status() const {
     std::lock_guard<std::mutex> lk(im->xf_mu);
     return im->xf2_status;
-}
-std::string Tiers::expfile_status() const {
-    std::lock_guard<std::mutex> lk(im->xf_mu);
-    return im->xf_status;
 }
 
 } // namespace nc

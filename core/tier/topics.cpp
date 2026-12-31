@@ -1,9 +1,9 @@
 // topics.cpp - see topics.h
-#define NOMINMAX
-#include <windows.h>
-
 #include "topics.h"
-#include "load/json.h"      // widen_path
+#include "platform/cpu.h"
+#include "platform/fs.h"
+#include "platform/io.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <numeric>
@@ -17,7 +17,6 @@ struct Header {
 };
 static_assert(sizeof(Header) == 48, "library file header");
 
-std::wstring widen(const std::string& s) { return widen_path(s); }
 u64 mix(u64 h, const u8* p, size_t n) {
     size_t i = 0;
     for (; i + 8 <= n; i += 8) { u64 v; memcpy(&v, p + i, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; }
@@ -29,8 +28,8 @@ u64 file_hash(Header h, const std::vector<u8>& q) {
     return mix(mix(0xCBF29CE484222325ull, (const u8*)&h, sizeof h), q.data(), q.size());
 }
 struct Handle {
-    HANDLE h;
-    ~Handle() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    plat::FileHandle h{};
+    ~Handle() { if (h) plat::close_file(h); }
 };
 } // namespace
 
@@ -55,40 +54,43 @@ bool save(const std::string& path, const Library& l, std::string* why) {
     hd.hash = file_hash(hd, l.q);
     const std::string tmp = path + ".tmp";
     {
-        Handle f{CreateFileW(widen(tmp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
-        DWORD put = 0;
-        if (f.h == INVALID_HANDLE_VALUE || !WriteFile(f.h, &hd, sizeof hd, &put, nullptr) || put != sizeof hd ||
-            !WriteFile(f.h, l.q.data(), (DWORD)l.q.size(), &put, nullptr) || put != l.q.size() || !FlushFileBuffers(f.h)) {
-            *why = strf("cannot write %s (error %lu)", tmp.c_str(), GetLastError());
+        uint32_t err = 0;
+        Handle f{plat::open_file(tmp, plat::OPEN_WRITE | plat::OPEN_CREATE_ALWAYS | plat::OPEN_EXCLUSIVE, nullptr, &err)};
+        uint32_t put = 0;
+        if (!f.h || plat::write_sync(f.h, &hd, sizeof hd, &put, &err) != plat::IoStatus::Ok || put != sizeof hd ||
+            plat::write_sync(f.h, l.q.data(), (uint32_t)l.q.size(), &put, &err) != plat::IoStatus::Ok || put != l.q.size() || !plat::flush_file(f.h)) {
+            *why = strf("cannot write %s (%s)", tmp.c_str(), plat::error_string(err ? err : plat::last_error()).c_str());
             return false;
         }
     }
-    if (!MoveFileExW(widen(tmp).c_str(), widen(path).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        *why = strf("cannot rename %s (error %lu)", tmp.c_str(), GetLastError());
+    uint32_t rerr = 0;
+    if (!plat::replace_file(tmp, path, &rerr)) {
+        *why = strf("cannot rename %s (%s)", tmp.c_str(), plat::error_string(rerr).c_str());
         return false;
     }
     return true;
 }
 
 LibraryPtr load(const std::string& path, int n_ord, int n_exp, u64 ident, std::string* why) {
-    Handle f{CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
-    if (f.h == INVALID_HANDLE_VALUE) { *why = strf("cannot open it (error %lu)", GetLastError()); return nullptr; }
+    uint32_t err = 0;
+    Handle f{plat::open_file(path, plat::OPEN_READ | plat::OPEN_EXISTING, nullptr, &err)};
+    if (!f.h) { *why = strf("cannot open it (%s)", plat::error_string(err).c_str()); return nullptr; }
     Header hd;
-    DWORD got = 0;
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(f.h, &sz) || !ReadFile(f.h, &hd, sizeof hd, &got, nullptr) || got != sizeof hd) { *why = "too short"; return nullptr; }
+    uint32_t got = 0;
+    uint64_t sz = 0;
+    if (!plat::file_size(f.h, &sz) || plat::read_sync(f.h, &hd, sizeof hd, &got) != plat::IoStatus::Ok || got != sizeof hd) { *why = "too short"; return nullptr; }
     if (memcmp(hd.magic, "NCTOPIC1", 8) != 0 || hd.version != 1 || hd.zero != 0) { *why = "not a library of a known version (1)"; return nullptr; }
     if (n_ord < 1 || n_exp < 1 || hd.n_ord != (u32)n_ord || hd.n_exp != (u32)n_exp) { *why = "made for a different number of experts"; return nullptr; }
     if (hd.rows < 1 || hd.rows > (u32)MAX_ROWS) { *why = strf("%u rows (1 to %d)", hd.rows, MAX_ROWS); return nullptr; }
     const u64 bytes = (u64)hd.rows * (u64)n_ord * (u64)n_exp;
-    if (bytes > 0x40000000ull || (u64)sz.QuadPart != sizeof hd + bytes) { *why = "unexpected file size"; return nullptr; }
-    const char* any_id = getenv("NC_TOPICS_ANY_IDENT");
-    if (hd.ident != ident && !(any_id && any_id[0] == '1')) { *why = "made for a different checkpoint"; return nullptr; }
+    if (bytes > 0x40000000ull || sz != sizeof hd + bytes) { *why = "unexpected file size"; return nullptr; }
+    const std::string any_id = plat::get_env("NC_TOPICS_ANY_IDENT");
+    if (hd.ident != ident && !(!any_id.empty() && any_id[0] == '1')) { *why = "made for a different checkpoint"; return nullptr; }
     auto l = std::make_shared<Library>();
     l->n_ord = n_ord; l->n_exp = n_exp; l->rows = (int)hd.rows;
     l->ident = hd.ident;
     l->q.resize((size_t)bytes);
-    if (!ReadFile(f.h, l->q.data(), (DWORD)bytes, &got, nullptr) || got != (DWORD)bytes) { *why = "cannot read the rows"; return nullptr; }
+    if (plat::read_sync(f.h, l->q.data(), (uint32_t)bytes, &got) != plat::IoStatus::Ok || got != (uint32_t)bytes) { *why = "cannot read the rows"; return nullptr; }
     if (file_hash(hd, l->q) != hd.hash) { *why = "damaged (its hash does not match)"; return nullptr; }
     return l;
 }
@@ -206,7 +208,7 @@ void Worker::cancel() {
     gen_++;
 }
 void Worker::run() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);       // the engine's threads come first
+    plat::set_current_thread_low_priority();       // the engine's threads come first
     std::vector<u32> c;
     std::vector<f32> history;
     std::vector<u32> prev_local;

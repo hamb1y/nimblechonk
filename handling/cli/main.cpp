@@ -17,12 +17,12 @@
 #include "common/version.h"
 #include "config/yaml_config.h"
 #include "kernels/gpu/graph.h"
+#include "platform/fs.h"
+#include "platform/mem.h"
 #include "telemetry/reporter.h"
 #include "update/updater.h"
 #include "vision/img_decode.h"
 #include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
 
 using namespace nc;
 
@@ -78,11 +78,7 @@ static CliArgs parse_cli(int argc, char** argv) {
 }
 
 static std::string get_exe_dir() {
-    std::wstring w = program_dir();
-    int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string out(need, '\0');
-    if (need > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), out.data(), need, nullptr, nullptr);
-    return out;
+    return program_dir_utf8();
 }
 
 static std::string parent_dir(const std::string& d) {
@@ -342,25 +338,27 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
            cpu_has_avx512() ? "yes" : "no",
            cpu_has_avx512_bf16() ? "yes" : "no",
            cpu_has_avxvnni() ? "yes" : "no");
-    double ram_total = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0 * 1024.0);
-    double ram_avail = nc_platform_mem_available_gib();
+    plat::SystemMemory sm{};
+    plat::query_system_memory(&sm);
+    double ram_total = (double)sm.total_phys / (1024.0 * 1024.0 * 1024.0);
+    double ram_avail = (double)sm.avail_phys / (1024.0 * 1024.0 * 1024.0);
     printf("  Host RAM:   %.2f GiB total, %.2f GiB available\n", ram_total, ram_avail);
 
     std::string ckpt = expand_yaml_string(cfg.model.checkpoint);
     struct stat st{};
-    printf("  Model dir:  %s (%s)\n", ckpt.c_str(), stat(ckpt.c_str(), &st) == 0 ? "found" : "MISSING");
+    printf("  Model dir:  %s (%s)\n", ckpt.c_str(), plat::path_exists(ckpt) ? "found" : "MISSING");
     std::string ef2 = ckpt + "/experts2.ncx";
     if (stat(ef2.c_str(), &st) == 0) {
         printf("  experts2:   %.2f GiB (%s)\n", (double)st.st_size / (1024.0 * 1024.0 * 1024.0), ef2.c_str());
     }
     std::string vis = ckpt + "/vision.safetensors";
-    printf("  vision:     %s\n", stat(vis.c_str(), &st) == 0 ? "present (CPU Pixtral ViT)" : "not installed");
+    printf("  vision:     %s\n", plat::path_exists(vis) ? "present (CPU Pixtral ViT)" : "not installed");
 
-    struct statvfs vfs{};
-    const char* df_target = stat(ckpt.c_str(), &st) == 0 ? ckpt.c_str() : root_d.c_str();
-    if (statvfs(df_target, &vfs) == 0) {
-        double free_gib = (double)vfs.f_bavail * (double)vfs.f_frsize / (1024.0 * 1024.0 * 1024.0);
-        printf("  Disk free:  %.2f GiB (%s)\n", free_gib, df_target);
+    const std::string df_target = plat::path_exists(ckpt) ? ckpt : root_d;
+    uint64_t free_bytes = 0;
+    if (plat::disk_free_bytes(df_target, &free_bytes)) {
+        double free_gib = (double)free_bytes / (1024.0 * 1024.0 * 1024.0);
+        printf("  Disk free:  %.2f GiB (%s)\n", free_gib, df_target.c_str());
     }
     printf("  GPU:\n");
     fflush(stdout);
@@ -491,9 +489,7 @@ int main(int argc, char** argv) {
             "  --vram-gb G (0=auto)  --vram-reserve-hard-mb M (300)  --vram-reserve-soft-mb M (512)\n"
             "  --cpu-hard-cap-pct P (90)  --cpu-soft-cap-pct P (80)  --rt-io-thread on|off\n"
             "  --disk-spillover on|off  --disk-cache-dir DIR  --disk-cache-max-gb G (8.0)  --disk-min-tokens N (1024)\n"
-            "  --ctx N (262144)   --expfile auto|off|PATH  --expfile2 auto|off|PATH  --no-lock\n"
-            "  --dflash PATH|off  --dflash-quant q4|fp8|bf16  --dflash-k N (4)  --dflash-block N (4)\n"
-            "  --dflash-tap M (0..3)  --dflash-miss-gate X (2.5)  --dflash-no-selector\n",
+            "  --ctx N (524288)   --expfile2 auto|off|PATH  --no-lock\n",
             build_version().c_str());
     return 1;
 }

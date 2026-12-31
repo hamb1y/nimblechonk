@@ -14,7 +14,6 @@
 #include "common/base.h"
 #include "engine/engine.h"
 #include "engine/session.h"
-#include "spec/dflash2.h"
 #include "tokenizer/chat.h"
 #include "tokenizer/tekken.h"
 
@@ -91,7 +90,7 @@ public:
     bool spill_live_to_disk(Engine& eng, std::string* note_out = nullptr);
     size_t evict_ram_checkpoints(size_t keep_count, bool keep_root_only = false);
 
-    void clear(Engine* eng, DFlash2Gen* dflash);
+    void clear(Engine* eng);
 
     bool extends_last_conv(const Engine& eng, const std::vector<ChatMessage>& msgs,
                            const std::string& effort, const std::string& tools_json) const;
@@ -99,12 +98,12 @@ public:
     void save_checkpoint(Engine& eng, const std::string& preferred_label = "");
 
     // Resolve token-ID prefix via Tier 2 (exact-prefix), Tier 3 (radix-rewind), Tier 3.5 (nvme-radix), or Tier 4 (cold-reset).
-    size_t resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
+    size_t resolve_prefix_ids(Engine& eng,
                               const std::vector<int>& ids, bool reuse_kv,
                               std::string& mode_out);
 
     // Resolve chat prompt via Tier 1 (msg-continue) or fall through to resolve_prefix_ids().
-    std::vector<int> resolve_chat(Engine& eng, DFlash2Gen* dflash, const Tekken& tok, int eos_id,
+    std::vector<int> resolve_chat(Engine& eng, const Tekken& tok, int eos_id,
                                   const std::vector<ChatMessage>& msgs, const std::string& effort,
                                   const std::string& tools_json, size_t& common_out,
                                   std::string& mode_out);
@@ -152,7 +151,7 @@ private:
     void load_disk_index();
     void save_disk_index() const;
     void enforce_disk_budget();
-    bool restore_disk_entry(Engine& eng, DFlash2Gen* dflash, u64 target_hash,
+    bool restore_disk_entry(Engine& eng, u64 target_hash,
                             bool restore_conv_tail, const Tekken* tok, int eos_id,
                             const std::vector<ChatMessage>* msgs,
                             std::vector<int>* ids_out, size_t* common_out);

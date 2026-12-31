@@ -311,22 +311,10 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "tiering.topics") return need_str(c.tiering.topics);
     if (key == "tiering.topics_any_ident") return need_bool(c.tiering.topics_any_ident);
     if (key == "tiering.route_map") return need_str(c.tiering.route_map);
-    if (key == "tiering.expfile") return need_str(c.tiering.expfile);
     if (key == "tiering.expfile2") return need_str(c.tiering.expfile2);
     if (key == "tiering.usage_path") return need_str(c.tiering.usage_path);
     if (key == "tiering.kernel_cache") return need_str(c.tiering.kernel_cache);
     if (key == "tiering.warm_guess") return need_int(c.tiering.warm_guess);
-
-    // dflash2.*
-    if (key == "dflash2.enabled") return need_bool(c.dflash2.enabled);
-    if (key == "dflash2.model_dir") return need_str(c.dflash2.model_dir);
-    if (key == "dflash2.quant") return need_str(c.dflash2.quant);
-    if (key == "dflash2.verify_k") return need_int(c.dflash2.verify_k);
-    if (key == "dflash2.draft_block") return need_int(c.dflash2.draft_block);
-    if (key == "dflash2.tap_mode") return need_int(c.dflash2.tap_mode);
-    if (key == "dflash2.miss_gate") return need_dbl(c.dflash2.miss_gate);
-    if (key == "dflash2.use_selector") return need_bool(c.dflash2.use_selector);
-    if (key == "dflash2.selector_top_k") return need_int(c.dflash2.selector_top_k);
 
     // radix.*
     if (key == "radix.enabled") return need_bool(c.radix.enabled);
@@ -596,29 +584,9 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("topics")) cfg.tiering.topics = expand_yaml_string(str("topics"));
     if (has("topics-strict-id")) cfg.tiering.topics_any_ident = false;
     if (has("route-map")) cfg.tiering.route_map = expand_yaml_string(str("route-map"));
-    if (has("expfile")) cfg.tiering.expfile = expand_yaml_string(str("expfile"));
     if (has("expfile2")) cfg.tiering.expfile2 = expand_yaml_string(str("expfile2"));
     if (has("usage")) cfg.tiering.usage_path = expand_yaml_string(str("usage"));
     if (has("kernel-cache")) cfg.tiering.kernel_cache = expand_yaml_string(str("kernel-cache"));
-
-    // dflash2
-    if (has("dflash")) {
-        std::string v = str("dflash");
-        if (lower(v) == "off" || lower(v) == "false" || v == "0") {
-            cfg.dflash2.enabled = false;
-        } else {
-            cfg.dflash2.enabled = true;
-            cfg.dflash2.model_dir = expand_yaml_string(v);
-        }
-    }
-    if (has("dflash-enabled")) cfg.dflash2.enabled = as_bool("dflash-enabled");
-    if (has("dflash-quant")) cfg.dflash2.quant = lower(str("dflash-quant"));
-    if (has("dflash-k")) cfg.dflash2.verify_k = as_int("dflash-k");
-    if (has("dflash-block")) cfg.dflash2.draft_block = as_int("dflash-block");
-    if (has("dflash-tap")) cfg.dflash2.tap_mode = as_int("dflash-tap");
-    if (has("dflash-miss-gate")) cfg.dflash2.miss_gate = as_dbl("dflash-miss-gate");
-    if (has("dflash-no-selector")) cfg.dflash2.use_selector = false;
-    if (has("dflash-top-k")) cfg.dflash2.selector_top_k = as_int("dflash-top-k");
 
     // radix
     if (has("no-radix")) cfg.radix.enabled = false;
@@ -719,21 +687,9 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              "  topics: %s\n"
              "  topics_any_ident: %s\n"
              "  route_map: %s\n"
-             "  expfile: %s\n"
              "  expfile2: %s\n"
              "  usage_path: %s\n"
              "  kernel_cache: %s\n"
-             "\n"
-             "dflash2:\n"
-             "  enabled: %s\n"
-             "  model_dir: %s\n"
-             "  quant: %s\n"
-             "  verify_k: %d\n"
-             "  draft_block: %d\n"
-             "  tap_mode: %d\n"
-             "  miss_gate: %.1f\n"
-             "  use_selector: %s\n"
-             "  selector_top_k: %d\n"
              "\n"
              "radix:\n"
              "  enabled: %s\n"
@@ -820,19 +776,9 @@ std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_no
              yaml_quote(c.tiering.topics).c_str(),
              b(c.tiering.topics_any_ident),
              yaml_quote(c.tiering.route_map).c_str(),
-             yaml_quote(c.tiering.expfile).c_str(),
              yaml_quote(c.tiering.expfile2).c_str(),
              yaml_quote(c.tiering.usage_path).c_str(),
              yaml_quote(c.tiering.kernel_cache).c_str(),
-             b(c.dflash2.enabled),
-             yaml_quote(c.dflash2.model_dir).c_str(),
-             yaml_quote(c.dflash2.quant).c_str(),
-             c.dflash2.verify_k,
-             c.dflash2.draft_block,
-             c.dflash2.tap_mode,
-             c.dflash2.miss_gate,
-             b(c.dflash2.use_selector),
-             c.dflash2.selector_top_k,
              b(c.radix.enabled),
              b(c.radix.msg_continue),
              c.radix.max_checkpoints,

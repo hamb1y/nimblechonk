@@ -9,6 +9,12 @@
 #include <string>
 #include <vector>
 
+#include "platform/io.h"
+
+namespace nc {
+struct Checkpoint;
+}
+
 namespace nc::expfile2 {
 
 using u8 = uint8_t;
@@ -83,10 +89,18 @@ struct Entry {
 static_assert(sizeof(Header) == HEADER_BYTES, "header = one sector");
 static_assert(sizeof(Entry) == ENTRY_BYTES, "entry = 48 bytes");
 
+u64 xxh64(const void* data, size_t n, u64 seed = 0);
 u64 header_hash(const Header& h);
 u64 entry_check(const Entry& e);
 u64 data_offset_for(u64 n_records);
 inline u64 round_sector(u64 n) { return (n + SECTOR - 1) & ~(SECTOR - 1); }
+void make_probe_canonical(u8* dst, size_t n);
+
+struct Identity { u64 layout = 0, full = 0; };
+Identity checkpoint_identity(const Checkpoint& ck);
+
+bool read_at(plat::FileHandle h, u64 off, void* dst, u32 n, u32* got = nullptr);
+bool write_at(plat::FileHandle h, u64 off, const void* src, u32 n);
 // The encoder probe: XXH64 of cx::encode() of two fixed synthetic raw records (pseudo-random codes, scale bytes in
 // 112..123 and in {120, 121}, dead units with zero codes of both signs). Equal probes <=> the encoder writes the same
 // bytes for those inputs.
@@ -118,8 +132,8 @@ class File {
     // class valid and large enough), n_scale255 == 0, the class table and the total. Does NOT read the records.
     bool open(const std::string& path, const Expect& want, std::string* why);
     void close();
-    bool is_open() const { return h_ != nullptr; }
-    void* handle() const { return h_; }
+    bool is_open() const { return h_.valid(); }
+    plat::FileHandle handle() const { return h_; }
     const Header& header() const { return hd_; }
     const Entry& entry(int g) const { return table_[(size_t)g]; }
     u64 offset(int g) const { return table_[(size_t)g].offset; }
@@ -130,7 +144,7 @@ class File {
     bool spot_check(int n_random, u64 seed, std::string* why) const;
 
   private:
-    void* h_ = nullptr;
+    plat::FileHandle h_{};
     Header hd_{};
     std::vector<Entry> table_;
 };

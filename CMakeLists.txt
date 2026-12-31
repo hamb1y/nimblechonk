@@ -9,9 +9,8 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Include paths: clean core/ + core/platform/ + handling/ separation
+# Include paths: clean core/ + handling/ separation
 set(NC_INCLUDES
-    ${CMAKE_SOURCE_DIR}/core/platform
     ${CMAKE_SOURCE_DIR}/core
     ${CMAKE_SOURCE_DIR}/core/kernels/cpu
     ${CMAKE_SOURCE_DIR}/core/kernels/gpu
@@ -54,7 +53,6 @@ set(NC_COMMON_FLAGS
     -DNC_COMMIT="${NC_GIT_COMMIT}"
     -DNC_DIRTY=${NC_GIT_DIRTY}
     -DNC_BUILD_TIME="2026-12-30"
-    -include ${CMAKE_SOURCE_DIR}/core/platform/crt_compat.h
 )
 
 # Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avxvnni/* -> x86-64-v3 + AVX-VNNI, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI/BF16, else -march=native
@@ -76,14 +74,34 @@ function(nc_apply_arch_flags target)
     endforeach()
 endfunction()
 
-# Shared platform library (isolated Linux io_uring/THP/CUDA/NVML/NVRTC dlopen shim)
-add_library(nc_platform STATIC
-    core/platform/win_compat.cpp
-)
+# Cross-platform OS handler (explicit Linux vs Win32 backends)
+if(WIN32)
+    set(NC_PLATFORM_SRCS
+        core/platform/win32/io_win32.cpp
+        core/platform/win32/mem_win32.cpp
+        core/platform/win32/cpu_win32.cpp
+        core/platform/win32/dl_win32.cpp
+        core/platform/win32/fs_win32.cpp
+    )
+else()
+    set(NC_PLATFORM_SRCS
+        core/platform/linux/io_linux.cpp
+        core/platform/linux/mem_linux.cpp
+        core/platform/linux/cpu_linux.cpp
+        core/platform/linux/dl_linux.cpp
+        core/platform/linux/fs_linux.cpp
+    )
+endif()
+
+add_library(nc_platform STATIC ${NC_PLATFORM_SRCS})
 target_include_directories(nc_platform PUBLIC ${NC_INCLUDES})
 target_compile_options(nc_platform PRIVATE ${NC_COMMON_FLAGS})
 nc_apply_arch_flags(nc_platform)
-target_link_libraries(nc_platform PUBLIC pthread dl uring)
+if(WIN32)
+    target_link_libraries(nc_platform PUBLIC bcrypt shell32)
+else()
+    target_link_libraries(nc_platform PUBLIC pthread dl uring)
+endif()
 
 # Core library sources
 file(GLOB NC_CORE_SRCS CONFIGURE_DEPENDS
@@ -139,12 +157,6 @@ nc_apply_arch_flags(nimblechonk)
 target_link_libraries(nimblechonk PRIVATE nc_handling)
 
 # Tools
-add_executable(xf_expfile tools/xf_expfile.cpp)
-target_include_directories(xf_expfile PRIVATE ${NC_INCLUDES})
-target_compile_options(xf_expfile PRIVATE ${NC_COMMON_FLAGS})
-nc_apply_arch_flags(xf_expfile)
-target_link_libraries(xf_expfile PRIVATE nc_core)
-
 add_executable(xf_expfile2 tools/xf_expfile2.cpp)
 target_include_directories(xf_expfile2 PRIVATE ${NC_INCLUDES})
 target_compile_options(xf_expfile2 PRIVATE ${NC_COMMON_FLAGS})
@@ -157,13 +169,7 @@ target_compile_options(ncx_stream_pack PRIVATE ${NC_COMMON_FLAGS})
 nc_apply_arch_flags(ncx_stream_pack)
 target_link_libraries(ncx_stream_pack PRIVATE nc_core)
 
-add_executable(bench_dflash2 tools/bench_dflash2.cpp)
-target_include_directories(bench_dflash2 PRIVATE ${NC_INCLUDES})
-target_compile_options(bench_dflash2 PRIVATE ${NC_COMMON_FLAGS})
-nc_apply_arch_flags(bench_dflash2)
-target_link_libraries(bench_dflash2 PRIVATE nc_handling)
-
-# Linux io_uring + O_DIRECT + IOCP unit test
+# Linux io_uring + O_DIRECT + batched async I/O unit test
 add_executable(t_linux_uring tests/t_linux_uring.cpp)
 target_include_directories(t_linux_uring PRIVATE ${NC_INCLUDES})
 target_compile_options(t_linux_uring PRIVATE ${NC_COMMON_FLAGS})

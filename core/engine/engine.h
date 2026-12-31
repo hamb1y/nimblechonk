@@ -290,10 +290,6 @@ struct EngineOptions {
     // the scratch buffers hold max_rows rows, and max_rows - 1 copies of the GDP states are kept for the rejected drafts.
     // Supports up to 8 rows (B = 5..8 chunked into <= 4 rows for linear/small kernels; single provider step for all B rows).
     int max_rows = 1;
-    // ---- DFlash2 target feature tap hook (src/gpu/dflash2_gpu.h, src/model/dflash2.h). Zero overhead when false.
-    bool dflash_taps = false;
-    int dflash_tap_mode = 0;   // 0: next-stage norm readout; 1: raw next-stage; 2: r_out*S norm; 3: stream 0 (S[0])
-    int dflash_tap_cap = 4096; // max prompt tokens captured during Engine::ingest for DFlash2 context
     // Quantize BF16 dense projections (GDP wqkvg/wo + lm_head) to MXFP8 E4M3 (cos ~0.99965): frees ~1.55 GB VRAM (+465 hot VRAM experts) and accelerates batched verify/head 3-4x.
     bool dense_fp8 = false;
     // Quantize GDP wqkvg to RHT-128 NVFP4 (4.5 bpw, wo kept MXFP8): 100.00% Top-1, 0.0027 KLD, frees ~850 MiB VRAM vs dense_fp8!
@@ -863,19 +859,6 @@ class Engine {
     // The final hidden state [cfg().dim] of the last step (the input of the output head); false when it had no logits.
     bool read_hidden(f32* out);
 
-    // ---- DFlash2 integration hooks (zero overhead when EngineOptions::dflash_taps == false)
-    void set_dflash_taps(bool on);
-    void set_dflash_tap_mode(int mode);
-    // Optional callback invoked at the end of Engine::ingest with the last min(n, dflash_tap_cap) tokens' [5*H] taps.
-    void set_ingest_tap_callback(std::function<void(const f32* taps_5H, int n_tok)> cb);
-    // Device pointer to [B, 5 * H] fp32 taps from the last step / step_cands / step_rows call (0 when dflash_taps off).
-    gpu::dptr dflash_taps_dev() const;
-    // Embed n token ids into host_out[n * H] reusing the engine's embedding cache / checkpoint reader.
-    void dflash_embed_tokens(const int* toks, int n, f32* host_out);
-    // Project n_pos draft hidden states [n_pos, H] fp32 through the already-loaded target lm_head (m.h2 or m.out)
-    // and extract top-K (id, val) per row on GPU (downloads only n_pos * topk ints + floats).
-    void dflash_project_topk(gpu::dptr hidden_d, int n_pos, int topk, std::vector<int>& out_ids, std::vector<f32>& out_vals);
-
   private:
     struct Blk;
     struct Impl;
@@ -913,7 +896,6 @@ class Engine {
     PassRecord* rec_ = nullptr;
     VacateFn vacate_;
     GrowFn grow_;
-    std::function<void(const f32* taps_5H, int n_tok)> ingest_tap_cb_;
     int slab_target_ = 0;
     size_t grow_reserve_() const;                      // what slab_grow leaves free: vram_reserve, and a slack under vram_floor
     std::unique_ptr<gpu::VramBudgetRule> borrow_;      // borrow_vram_begin .. borrow_vram_end

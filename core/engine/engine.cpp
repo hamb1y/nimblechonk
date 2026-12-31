@@ -1,10 +1,7 @@
 // engine.cpp — trunk orchestration (see engine.h). The schedule of step() is DESIGN.md §2 / spec 02 §7.
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <psapi.h>
-
 #include "engine.h"
+#include "platform/dl.h"
+#include "platform/mem.h"
 #include <functional>
 #include "spec/mtpdraft.h"
 #include "routepred.h"
@@ -20,7 +17,6 @@
 #include <unordered_map>
 
 #include "kernels/gpu/attn.h"
-#include "kernels/gpu/dflash2_gpu.h"
 #include "kernels/gpu/gdp.h"
 #include "kernels/gpu/gemm.h"
 #include "kernels/gpu/graph.h"
@@ -44,8 +40,8 @@ using gpu::Mat;
 // evaluates the CPU experts, so the queue is flushed explicitly with the non-blocking cuStreamQuery(0) (about 6 us).
 // cuda.h has no such call; it is fetched here from the already loaded nvcuda.dll.
 static void gpu_flush() {
-    typedef int(__stdcall * StreamQuery)(void*);
-    static StreamQuery q = (StreamQuery)(void*)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuStreamQuery");
+    typedef int(NC_STDCALL * StreamQuery)(void*);
+    static StreamQuery q = (StreamQuery)plat::dl_sym(plat::dl_open("nvcuda"), "cuStreamQuery");
     gpu::graph_cut();
     if (q) q(nullptr);
 }
@@ -462,9 +458,6 @@ struct Engine::Impl {
     std::vector<f32> mt_val, mt_emb;
     int mt_emb_tok = -1;               // token whose embedding is in mt_emb
     dptr emb = 0, S = 0, x = 0, xs = 0, f = 0, u = 0, u2 = 0, xn = 0, h = 0, logits = 0;
-    dptr tap_buf = 0;                  // DFlash2 target taps [R, 5, H] fp32 (allocated only when dflash_taps is enabled)
-    dptr df_logits_d = 0;              // DFlash2 reusable projection buffer [cap, vocab] fp32
-    int df_logits_cap = 0;
     dptr gd = 0, zg = 0, zc = 0, z = 0, zn = 0, routed = 0, ftmp = 0;
     dptr qkvg = 0, db = 0, y = 0, qkv = 0, ikw = 0, iq = 0, o = 0;
     // host
@@ -997,9 +990,9 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
             quantize_hostmat_rht64_q6(hh.out);
             h2_why_ = "head_q6";
             opt_.draft_head = false;
-        } else if (opt_.head_fp8 || (opt_.dense_fp8 && opt_.dflash_taps)) {
+        } else if (opt_.head_fp8) {
             quantize_hostmat_mxfp8(hh.out);
-            h2_why_ = opt_.head_fp8 ? "head_fp8" : "dense_fp8";
+            h2_why_ = "head_fp8";
             opt_.draft_head = false;
         } else if (!opt_.head2) h2_why_ = "off";
         else if (!gpu::linear_pack12()) h2_why_ = "packing off";
@@ -1033,7 +1026,6 @@ Engine::Engine(const Checkpoint& ck, const EngineOptions& opt) : ck_(ck), cfg_(c
     auto fl = [](size_t n) { return gpu::alloc_n<f32>(n ? n : 4); };
     m.emb = fl(R * H); m.S = fl(R * 3 * H); m.x = fl(R * H); m.xs = fl(R * H); m.f = fl(R * H); m.u = fl(R * H); m.u2 = fl(R * H); m.xn = fl(R * H);
     m.hcur = m.hout = m.h = fl(R * H);
-    if (opt_.dflash_taps) m.tap_buf = fl(R * 5 * (size_t)H);
     m.logits = fl((size_t)c.vocab);
     // routing lookahead: targets, gate views, scratch
     if (c.n_moe == 0) opt_.lookahead = 0;
@@ -1353,7 +1345,7 @@ Engine::~Engine() {
     if (m.pr_st) gpu::release(m.pr_st);
     for (dptr p : {m.dh_x4[0], m.dh_x4[1], m.dh_hn[0], m.dh_hn[1], m.dh_u4, m.dh_part4, m.dh_ck[0], m.dh_ck[1]}) if (p) gpu::release(p);
     for (void* p : {(void*)m.dh_out_h, (void*)m.dh_flag_h}) if (p) gpu::free_pinned(p);
-    for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.tap_buf, m.df_logits_d, m.rows_u_d, m.rows_part_d, m.rows_cand_out_d, m.rows_logits_d, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
+    for (dptr p : {m.emb, m.S, m.x, m.xs, m.f, m.u, m.u2, m.xn, m.h, m.logits, m.rows_u_d, m.rows_part_d, m.rows_cand_out_d, m.rows_logits_d, m.gd, m.zg, m.zc, m.z, m.zn, m.routed, m.ftmp, m.qkvg, m.db, m.y, m.qkv,
                    m.ikw, m.iq, m.o, m.xla[0], m.xla[1], m.cand_scr, m.cand_out, m.yg, m.ycd, m.brun_d, m.u2r, m.cw_what, m.hints, m.xlate, m.gsnap,
                    m.rrun_d})
         if (p) gpu::release(p);
@@ -1432,66 +1424,6 @@ bool Engine::read_hidden(f32* out) {
     mtp_cancel_();
     gpu::download(out, m_->hcur, (size_t)cfg_.dim * sizeof(f32));
     return true;
-}
-
-static int dflash_tap_slot(int b) {
-    switch (b) {
-        case 0:  return 0;
-        case 10: return 1;
-        case 19: return 2;
-        case 29: return 3;
-        case 39: return 4;
-        default: return -1;
-    }
-}
-
-void Engine::set_dflash_taps(bool on) {
-    opt_.dflash_taps = on;
-    if (on && !m_->tap_buf) {
-        m_->tap_buf = gpu::alloc_n<f32>((size_t)m_->rows * 5 * (size_t)cfg_.dim);
-    }
-}
-
-void Engine::set_dflash_tap_mode(int mode) {
-    if (mode < 0 || mode > 3) die("engine: dflash_tap_mode = %d (0..3)", mode);
-    opt_.dflash_tap_mode = mode;
-}
-
-void Engine::set_ingest_tap_callback(std::function<void(const f32* taps_5H, int n_tok)> cb) {
-    ingest_tap_cb_ = std::move(cb);
-}
-
-gpu::dptr Engine::dflash_taps_dev() const {
-    return opt_.dflash_taps ? m_->tap_buf : 0;
-}
-
-void Engine::dflash_embed_tokens(const int* toks, int n, f32* host_out) {
-    const int H = cfg_.dim;
-    for (int i = 0; i < n; i++) {
-        if (toks[i] < 0 || toks[i] >= cfg_.vocab) die("dflash_embed_tokens: token id %d out of range", toks[i]);
-        m_->embedding(ck_, toks[i], opt_.emb_cache, host_out + (size_t)i * (size_t)H);
-    }
-}
-
-void Engine::dflash_project_topk(gpu::dptr hidden_d, int n_pos, int topk, std::vector<int>& out_ids, std::vector<f32>& out_vals) {
-    Impl& m = *m_;
-    const int H = cfg_.dim;
-    const int V = cfg_.vocab;
-    if (n_pos <= 0) { out_ids.clear(); out_vals.clear(); return; }
-    if (n_pos > m.df_logits_cap) {
-        if (m.df_logits_d) gpu::release(m.df_logits_d);
-        m.df_logits_cap = std::max(n_pos, 16);
-        m.df_logits_d = gpu::alloc_n<f32>((size_t)m.df_logits_cap * (size_t)V);
-    }
-    if (h2_on_) {
-        gpu::head2_coarse_logits_batch(m.h2, hidden_d, m.df_logits_d, n_pos);
-    } else if (m.out.w) {
-        if (n_pos <= 8) gpu::mv(m.out, hidden_d, m.df_logits_d, n_pos);
-        else gpu::gemm(m.out, hidden_d, m.df_logits_d, n_pos);
-    } else {
-        die("dflash_project_topk: no output head loaded");
-    }
-    gpu::dflash_topk_rows(m.df_logits_d, n_pos, V, topk, out_ids, out_vals);
 }
 
 int Engine::lookahead_p_max() const { return (int)m_->la_ids.size(); }
@@ -2865,7 +2797,7 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         m.tl.done = gpu::event_create();
     }
     if (tail_on) gpu::experts_early_prepare(slab_, two);
-    const bool chain = !opt_.dflash_taps && opt_.chain_gates && !two && tail_on && (opt_.expert_tail & 3) == 3 && gpu::graph_open() && !la_on && !rec && opt_.bell_blocks == 0 &&
+    const bool chain = opt_.chain_gates && !two && tail_on && (opt_.expert_tail & 3) == 3 && gpu::graph_open() && !la_on && !rec && opt_.bell_blocks == 0 &&
                        (opt_.bell_fault == 0 || opt_.bell_fault >= 10) && c.top_k <= 16 && m.bseq < 0x7FFFF000u;
     if (chain) gpu::moe_sum_rmsnorm_chained_prepare(c.top_k, c.latent);
     if (late) gpu::hint_prepare(H);
@@ -2954,20 +2886,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
         return -1;
     };
     // a block without MoE, as the old order queues it
-    auto tap_block = [&](int b, int rows_b) {
-        if (!opt_.dflash_taps || !m.tap_buf) return;
-        const int slot = dflash_tap_slot(b);
-        if (slot < 0) return;
-        const int mode = opt_.dflash_tap_mode;
-        if (mode == 3) {
-            gpu::dflash_tap_read_streams(m.S, m.tap_buf, rows_b, H, slot, nullptr, 0, eps, false, 0, gpu::run_if());
-        } else if (mode == 2 || b + 1 >= n_run_) {
-            gpu::dflash_tap_read_streams(m.S, m.tap_buf, rows_b, H, slot, m.r_out, mode == 1 ? 0 : m.g_out, eps, mode != 1, -1, gpu::run_if());
-        } else {
-            const Blk& nx = m.blk[(size_t)b + 1];
-            gpu::dflash_tap_read_streams(m.S, m.tap_buf, rows_b, H, slot, nx.c_mix.r, mode == 1 ? 0 : nx.g_mix, eps, mode != 1, -1, gpu::run_if());
-        }
-    };
     auto queue_plain = [&](int b) {
         Blk& k = m.blk[(size_t)b];
         queue_mixer(b);
@@ -2987,7 +2905,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             if (trace) tr(pre(b, "u2"), m.u2, (size_t)H);
             write_read(m.u2, 0, k.c_ffn.w, k.c_ffn.rho, rd, nr);
         }
-        tap_block(b, B);
         if (trace) tr(pre(b, "S"), m.S, (size_t)3 * (size_t)H);
     };
     // ---- EngineOptions::late_lookahead: the routing of the MoE block after b, predicted from the streams behind b's mixer write. Its read
@@ -3157,7 +3074,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     else gpu::moe_sum_rmsnorm(m.yg, ybd, bp.mask[0], bp.w, c.top_k, kb.lnorm, 0, m.zn, L, eps);
                     gpu::mv(kb.up, m.zn, m.routed, B);
                     write_read(m.routed, u2_of(kb), kb.c_ffn.w, kb.c_ffn.rho, bp.rd, bp.nr);
-                    tap_block(bp.b, B);
                     for (int t = bp.b + 1; t < b; t++) queue_plain(t);
                     queue_front(b, &n_rd, &seq);
                     gpu::flush();
@@ -3302,7 +3218,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     gpu::mv(k.up, m.zn, m.routed, B);
                     if ((ahm & 2) && fz) ahead_next(b);
                     write_read(m.routed, u2_of(k), k.c_ffn.w, k.c_ffn.rho, rd, nr);
-                    tap_block(b, B);
                     if (gp) {
                         gpu::record(m.gap_ev[(size_t)ord].c);
                         m.gap_wait_r = ord;
@@ -3409,7 +3324,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
             gpu::mv(k.up, m.zn, m.routed, B);
             if ((ahm & 2) && fz) ahead_next(b);
             write_read(m.routed, u2_of(k), k.c_ffn.w, k.c_ffn.rho, rd, nr);
-            tap_block(b, B);
             if (gp) {
                 gpu::record(m.gap_ev[(size_t)ord].c);
                 m.gap_wait_r = ord;
@@ -3504,7 +3418,6 @@ const f32* Engine::step_impl(int token, const f32* embed_override, bool want_log
                     for (int i = 0; i < H; i++) sum[(size_t)i] = a[(size_t)i] + s[(size_t)i];
                 }
                 write_read(m.routed, m.u2, k.c_ffn.w, k.c_ffn.rho, rd, nr);
-                tap_block(b, B);
             }
         }
         if (trace) tr(pre(b, "S"), m.S, (size_t)3 * (size_t)H);
@@ -3563,17 +3476,15 @@ struct IngestSource : prefill::ExpertSource {
     void consumed(int mo) override { if (ram) p->ingest_consumed(mo); }
 };
 size_t process_commit(size_t* peak = nullptr) {
-    PROCESS_MEMORY_COUNTERS pc{};
-    pc.cb = sizeof pc;
-    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pc, sizeof pc)) return 0;
-    if (peak) *peak = pc.PeakPagefileUsage;
-    return pc.PagefileUsage;
+    plat::ProcessMemory pm{};
+    if (!plat::query_process_memory(&pm)) return 0;
+    if (peak) *peak = (size_t)pm.peak_commit_bytes;
+    return (size_t)pm.commit_bytes;
 }
 double avail_gb() {
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof ms;
-    GlobalMemoryStatusEx(&ms);
-    return (double)ms.ullAvailPhys / 1073741824.0;
+    plat::SystemMemory sm{};
+    if (!plat::query_system_memory(&sm)) return 0.0;
+    return (double)sm.avail_phys / 1073741824.0;
 }
 // Attention caches parked in host memory during a pass (IngestOptions::park): rows [0, len) of every parked core live at
 // `host`, core after core, array after array, and all of them use the device cache memory of the first one (attn_lend).
@@ -3643,10 +3554,9 @@ struct ParkedCaches : prefill::CachePark {
     }
 };
 double commit_margin_gb() {
-    MEMORYSTATUSEX ms;
-    ms.dwLength = sizeof ms;
-    GlobalMemoryStatusEx(&ms);
-    return (double)ms.ullAvailPageFile / 1073741824.0;      // commit limit - committed (system-wide)
+    plat::SystemMemory sm{};
+    if (!plat::query_system_memory(&sm)) return 0.0;
+    return (double)sm.avail_commit / 1073741824.0;      // commit limit - committed (system-wide)
 }
 }
 
@@ -4103,55 +4013,11 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
         if (o.progress) { const int tot = std::max(1, ps.segments) * std::max(1, n_run_); o.progress(std::min(std::max(polls++ - 1, 0), tot), tot); }
         return user_cancel;
     };
-    std::vector<f32> tap_ingest_buf;
-    std::vector<f32> tap_ingest_tmp;
-    dptr tap_ingest_d = 0;
-    int tap_ingest_d_cap = 0;
-    const int tap_cap = opt_.dflash_tap_cap > 0 ? std::min(opt_.dflash_tap_cap, n) : 0;
-    const int tap_from = n - tap_cap;
-    const bool want_ingest_taps = opt_.dflash_taps && ingest_tap_cb_ && tap_cap > 0;
-    if (want_ingest_taps) {
-        tap_ingest_buf.assign((size_t)tap_cap * 5 * (size_t)c.dim, 0.0f);
-        rq.block_streams_mask = (1ull << 0) | (1ull << 10) | (1ull << 19) | (1ull << 29) | (1ull << 39);
-        rq.on_block_streams = [&](int block, int t0, int nt, dptr S_dev) {
-            const int slot = dflash_tap_slot(block);
-            if (slot < 0) return;
-            const int lo = std::max(t0, tap_from);
-            const int hi = t0 + nt;
-            if (lo >= hi) return;
-            const int take = hi - lo;
-            const int H = c.dim;
-            const int mode = opt_.dflash_tap_mode;
-            if (take > tap_ingest_d_cap) {
-                if (tap_ingest_d) gpu::release(tap_ingest_d);
-                tap_ingest_d_cap = take;
-                tap_ingest_d = gpu::alloc_n<f32>((size_t)tap_ingest_d_cap * 5 * (size_t)H);
-            }
-            const dptr S_sub = S_dev + (dptr)((size_t)(lo - t0) * 3 * (size_t)H * sizeof(f32));
-            if (mode == 3) {
-                gpu::dflash_tap_read_streams(S_sub, tap_ingest_d, take, H, slot, nullptr, 0, c.norm_eps, false, 0, 0);
-            } else if (mode == 2 || block + 1 >= n_run_) {
-                gpu::dflash_tap_read_streams(S_sub, tap_ingest_d, take, H, slot, m.r_out, mode == 1 ? 0 : m.g_out, c.norm_eps, mode != 1, -1, 0);
-            } else {
-                const Blk& nx = m.blk[(size_t)block + 1];
-                gpu::dflash_tap_read_streams(S_sub, tap_ingest_d, take, H, slot, nx.c_mix.r, mode == 1 ? 0 : nx.g_mix, c.norm_eps, mode != 1, -1, 0);
-            }
-            tap_ingest_tmp.resize((size_t)take * 5 * (size_t)H);
-            gpu::download(tap_ingest_tmp.data(), tap_ingest_d, tap_ingest_tmp.size() * sizeof(f32));
-            for (int i = 0; i < take; i++) {
-                const int dst_row = (lo + i) - tap_from;
-                memcpy(tap_ingest_buf.data() + ((size_t)dst_row * 5 + (size_t)slot) * (size_t)H,
-                       tap_ingest_tmp.data() + ((size_t)i * 5 + (size_t)slot) * (size_t)H,
-                       (size_t)H * sizeof(f32));
-            }
-        };
-    }
     in_ingest_ = true;
     Timer t_pass;
     pf->run(rq, &ps);
     st.sec_pass = t_pass.sec();
     in_ingest_ = false;
-    if (tap_ingest_d) { gpu::release(tap_ingest_d); tap_ingest_d = 0; }
     st.commit_after = process_commit();
     st.commit_peak = std::max(st.commit_peak, st.commit_after);
     st.ram_avail_min_gb = std::min(st.ram_avail_min_gb, avail_gb());
@@ -4201,9 +4067,6 @@ int Engine::ingest(const int* ids, int n, const IngestOptions& o, IngestStats* s
                 i32* r = routes.data() + ((size_t)t * (size_t)n_moe_run + (size_t)i) * (size_t)(1 + c.top_k);
                 hook_(r[0], nullptr, r + 1, nullptr);
             }
-    if (want_ingest_taps && ingest_tap_cb_) {
-        ingest_tap_cb_(tap_ingest_buf.data(), tap_cap);
-    }
     st.slab_after = slab_slots();
     st.sec_after = t_after.sec();
     st.sec = t_all.sec();

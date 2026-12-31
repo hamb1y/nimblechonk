@@ -1,8 +1,4 @@
 // mtpdraft.cpp - see mtpdraft.h
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 #include "mtpdraft.h"
 
 #include <algorithm>
@@ -11,12 +7,12 @@
 #include <random>
 #include <thread>
 
-#include "expfile/expfile.h"
 #include "expfile/expfile2.h"
 #include "kernels/cpu/compact.h"
 #include "kernels/gpu/gemm.h"
 #include "kernels/gpu/graph.h"
 #include "engine/engine.h"
+#include "platform/mem.h"
 #include "mtpset.h"
 
 namespace nc {
@@ -131,13 +127,13 @@ MtpDraft::MtpDraft(const Checkpoint& ck, const MtpDraftOptions& o) : ck_(ck), cf
         if (ck.is_ncxmodel) {
             const int g = c.n_moe * c.n_experts + e;
             const u32 rbytes = mtp_xf2.read_bytes(g);
-            u8* tmp = (u8*)VirtualAlloc(nullptr, rbytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            u8* tmp = static_cast<u8*>(plat::vm_alloc(rbytes));
             if (!tmp) die("MtpDraft: out of memory (%u bytes)", rbytes);
             u32 got = 0;
-            const bool ok = expfile::read_at(mtp_xf2.handle(), mtp_xf2.offset(g), tmp, rbytes, &got) && got >= mtp_xf2.entry(g).length;
-            if (!ok) { VirtualFree(tmp, 0, MEM_RELEASE); die("MtpDraft: .ncxmodel read of MTP expert %d failed", e); }
+            const bool ok = expfile2::read_at(mtp_xf2.handle(), mtp_xf2.offset(g), tmp, rbytes, &got) && got >= mtp_xf2.entry(g).length;
+            if (!ok) { plat::vm_free(tmp); die("MtpDraft: .ncxmodel read of MTP expert %d failed", e); }
             cx::to_canonical(tmp, dst);
-            VirtualFree(tmp, 0, MEM_RELEASE);
+            plat::vm_free(tmp);
         } else {
             const ExpertLoc& l = loc[(size_t)e];
             ck.read_bytes(l.shard, l.offset, expert_bytes(c), dst);

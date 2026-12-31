@@ -1,8 +1,4 @@
 // pf_io.cpp — see pf_io.h.
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 #include "pf_io.h"
 
 #include <algorithm>
@@ -15,26 +11,29 @@
 #include <thread>
 
 #include "kernels/gpu/cuda.h"
-#include "load/json.h"
+#include "platform/cpu.h"
+#include "platform/io.h"
+#include "platform/platform.h"
 
 namespace nc::prefill {
 
 namespace {
 constexpr u64 kSector = 4096;
-// ids in file order, records contiguous from off. host run: shard = -1, off = 0, ids in any order, record i of the
-// run is written at buffer offset i * rec by the HostSource (moe = the MoE ordinal of the job)
+constexpr uintptr_t kKeySsd = 1;
+constexpr uintptr_t kKeyHost = 2;
+constexpr uintptr_t kKeyWake = 3;
+
 struct Run { int job; int shard; u64 off; std::vector<int> ids; int moe = -1; bool host() const { return shard < 0; } };
 struct Buf {
     u8* base = nullptr;            // alloc_pinned result (freed)
     u8* p = nullptr;               // sector-aligned start inside it
-    int state = 0;                 // 0 free, 1 reading, 2 handed over (waiting for the copies), 3 complete, held (job not ready),
-                                   // 4 copied, held for HostSource::keep
+    int state = 0;                 // 0 free, 1 reading, 2 handed over (waiting for copies), 3 complete/held, 4 copied/held for keep
     Run run;
     u64 aligned = 0;               // file offset of p[0]
-    OVERLAPPED ov{};
-    HANDLE ev = nullptr;
+    bool io_done = false;
+    plat::IoCompletion io_comp{};
     Timer t;
-    double due = 0;                // IoDebug: seconds after the issue before the completion may be observed
+    double due = 0;                // IoDebug: seconds after issue before completion may be observed
 };
 struct Job { int pending = 0; int moe = -1; std::vector<u8> listed; };
 }
@@ -44,8 +43,9 @@ struct ExpertReader::Impl {
     size_t rec = 0;
     int run_records = 8, inflight = 2;
     size_t buf_bytes = 0;
-    std::vector<HANDLE> h;
+    std::vector<plat::FileHandle> h;
     std::vector<u64> fsize;
+    plat::AsyncIoQueue ioq{128, 1};
     std::vector<Buf> bufs;
     std::deque<Run> todo;
     std::map<int, Job> jobs;
@@ -67,11 +67,25 @@ struct ExpertReader::Impl {
     std::deque<std::pair<int, int>> keeps;     // the same for HostSource::keep, served when tasks is empty
     int n_keep = 0;                            // buffers in state 4
     bool quit = false;
-    HANDLE timer = nullptr;                    // high-resolution timer of wait_any (null = not available)
-    HANDLE host_ev = nullptr;                  // auto-reset: a host run completed (wakes wait_any)
     int n_host = 0;                            // host runs in flight
+
+    void record_completion(const plat::IoCompletion& c) {
+        if (c.user_key == kKeySsd && c.user_ptr) {
+            Buf* b = static_cast<Buf*>(c.user_ptr);
+            b->io_comp = c;
+            b->io_done = true;
+        }
+    }
+
+    void drain_io_nonblocking() {
+        plat::IoCompletion c{};
+        while (ioq.poll_completion(&c, 0)) {
+            record_completion(c);
+        }
+    }
+
     void worker() {
-        nc_platform_unpin_thread();
+        plat::unpin_current_thread();
         for (;;) {
             std::pair<int, int> t;
             bool keep;
@@ -80,19 +94,34 @@ struct ExpertReader::Impl {
                 cv.wait(lk, [&] { return quit || !tasks.empty() || !keeps.empty(); });
                 keep = tasks.empty();
                 std::deque<std::pair<int, int>>& q = keep ? keeps : tasks;
-                if (q.empty()) return;              // quit with nothing left
+                if (q.empty()) return;
                 t = q.front();
                 q.pop_front();
             }
             Buf& b = bufs[(size_t)t.first];
             if (keep) hs.keep(b.run.moe, b.run.ids[(size_t)t.second], b.p + (b.run.off - b.aligned) + (size_t)t.second * rec);
             else hs.fill(b.run.moe, b.run.ids[(size_t)t.second], b.p + (size_t)t.second * rec);
-            if (remaining[(size_t)t.first].fetch_sub(1, std::memory_order_acq_rel) == 1) SetEvent(host_ev);
+            if (remaining[(size_t)t.first].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                ioq.post_user(kKeyHost, nullptr);
+            }
         }
     }
-    void wait_host(Buf& b) {                   // until every record of host buffer b is filled (never free a buffer being written)
+
+    void wait_host(Buf& b) {
         const size_t i = (size_t)(&b - &bufs[0]);
-        while (remaining[i].load(std::memory_order_acquire) != 0) Sleep(1);
+        while (remaining[i].load(std::memory_order_acquire) != 0) plat::sleep_ms(1);
+    }
+
+    void wait_ssd_inflight() {
+        for (;;) {
+            bool any = false;
+            for (const Buf& b : bufs) {
+                if (b.state == 1 && !b.run.host() && !b.io_done) { any = true; break; }
+            }
+            if (!any) return;
+            plat::IoCompletion c{};
+            if (ioq.poll_completion(&c, 50)) record_completion(c);
+        }
     }
 };
 
@@ -101,40 +130,37 @@ ExpertReader::ExpertReader(const Checkpoint& ck, size_t rec_bytes, int n_buffers
     m.ck = ck;
     m.rec = rec_bytes;
     if (n_buffers < 1 || run_records < 1 || inflight < 1) die("ExpertReader: n_buffers %d, run_records %d, inflight %d", n_buffers, run_records, inflight);
+    if (!m.ioq.is_valid()) die("ExpertReader: failed to initialize async I/O queue");
     m.run_records = run_records;
     m.inflight = std::min(inflight, n_buffers);
     m.buf_bytes = ((size_t)run_records * rec_bytes + 2 * kSector + kSector - 1) & ~(size_t)(kSector - 1);
     for (int s = 0; s < ck.n_shards(); s++) {
-        HANDLE f = CreateFileW(widen_path(ck.shard_path(s)).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-        if (f == INVALID_HANDLE_VALUE) die("ExpertReader: cannot open %s unbuffered (error %lu)", ck.shard_path(s).c_str(), GetLastError());
+        uint32_t err = 0;
+        plat::FileHandle f = plat::open_file(
+            ck.shard_path(s),
+            plat::OPEN_READ | plat::OPEN_EXISTING | plat::OPEN_DIRECT | plat::OPEN_ASYNC | plat::OPEN_SHARE_WRITE,
+            nullptr, &err);
+        if (!f) die("ExpertReader: cannot open %s unbuffered (%s)", ck.shard_path(s).c_str(), plat::error_string(err).c_str());
+        if (!m.ioq.bind_file(f, kKeySsd)) die("ExpertReader: cannot bind %s to async I/O queue", ck.shard_path(s).c_str());
         m.h.push_back(f);
         m.fsize.push_back(ck.shard_size(s));
     }
     m.bufs.resize((size_t)n_buffers);
     for (Buf& b : m.bufs) {
-        b.base = (u8*)gpu::alloc_pinned(m.buf_bytes + kSector);       // unbuffered reads need a sector-aligned address
+        b.base = (u8*)gpu::alloc_pinned(m.buf_bytes + kSector);
         b.p = (u8*)(((uintptr_t)b.base + kSector - 1) & ~(uintptr_t)(kSector - 1));
-        b.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!b.ev) die("ExpertReader: CreateEvent failed");
     }
     m.remaining.reset(new std::atomic<int>[(size_t)n_buffers]);
     for (int i = 0; i < n_buffers; i++) m.remaining[(size_t)i].store(0);
-    m.host_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!m.host_ev) die("ExpertReader: CreateEvent failed");
-    m.timer = CreateWaitableTimerExW(nullptr, nullptr, 2 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
     m.clock.reset();
 }
 
 ExpertReader::~ExpertReader() {
     Impl& m = *m_;
     for (Buf& b : m.bufs) {
-        if (b.state == 1 && b.run.host()) m.wait_host(b);            // a worker may still write into it
-        else if (b.state == 1) {
-            DWORD got = 0;
-            GetOverlappedResult(m.h[(size_t)b.run.shard], &b.ov, &got, TRUE);   // never free memory a read still writes
-        }
+        if (b.state == 1 && b.run.host()) m.wait_host(b);
     }
+    m.wait_ssd_inflight();
     {
         std::lock_guard<std::mutex> lk(m.mu);
         m.quit = true;
@@ -143,11 +169,8 @@ ExpertReader::~ExpertReader() {
     for (auto& t : m.workers) t.join();
     for (Buf& b : m.bufs) {
         if (b.base) gpu::free_pinned(b.base);
-        if (b.ev) CloseHandle(b.ev);
     }
-    for (HANDLE f : m.h) CloseHandle(f);
-    if (m.host_ev) CloseHandle(m.host_ev);
-    if (m.timer) CloseHandle(m.timer);
+    for (plat::FileHandle& f : m.h) plat::close_file(f);
     delete m_;
 }
 
@@ -200,7 +223,7 @@ void ExpertReader::add(int job, int moe_ord, const std::vector<int>& ids, const 
     if (J.moe != moe_ord) die("ExpertReader::add: job %d is MoE %d, not %d", job, J.moe, moe_ord);
     std::vector<int> v = ids;
     for (int e : v) if (e < 0 || e >= (int)L.size()) die("ExpertReader::add: expert %d out of range", e);
-    std::vector<int> rk;                                      // [expert] its place in `order`
+    std::vector<int> rk;
     if (!order.empty()) {
         if (order.size() != ids.size()) die("ExpertReader::add: %zu places for %zu experts", order.size(), ids.size());
         rk.assign(L.size(), 0);
@@ -214,12 +237,9 @@ void ExpertReader::add(int job, int moe_ord, const std::vector<int>& ids, const 
         if (J.listed[(size_t)e]) die("ExpertReader::add: expert %d listed twice, or already queued for job %d", e, job);
         J.listed[(size_t)e] = 1;
     }
-    // insertion point: after every queued run of a job <= this one (an earlier job is always served first, so the
-    // exact needed set of block b is never queued behind a read-ahead of block b+1)
     size_t at = m.todo.size();
     while (at > 0 && m.todo[at - 1].job > job) at--;
     std::vector<Run> nr;
-    // host-sourced records first (served by the workers, in parallel with the SSD), in runs of any ids
     if (m.has_hs) {
         std::vector<int> ssd;
         for (int e : v) {
@@ -249,12 +269,11 @@ int ExpertReader::cancel(int job, const std::function<bool(int e)>& keep) {
     std::deque<Run> out;
     for (Run& r : m.todo) {
         if (r.job != job) { out.push_back(std::move(r)); continue; }
-        // keep the wanted records; split the run where records are dropped (a run must stay contiguous in the file)
         Run cur{r.job, r.shard, 0, {}, r.moe};
         for (size_t i = 0; i < r.ids.size(); i++) {
             const int e = r.ids[i];
             if (keep(e)) {
-                if (cur.ids.empty() && !r.host()) cur.off = r.off + (u64)i * m.rec;     // host runs: any ids, off 0
+                if (cur.ids.empty() && !r.host()) cur.off = r.off + (u64)i * m.rec;
                 cur.ids.push_back(e);
             } else {
                 dropped++;
@@ -282,6 +301,7 @@ int ExpertReader::pending(int job) const {
 
 bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, const Ready& ready) {
     Impl& m = *m_;
+    m.drain_io_nonblocking();
     {
         const double now = m.clock.sec();
         if (m.n_reading > 0) st_.sec_inflight += now - m.last_obs;
@@ -289,7 +309,7 @@ bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, con
     }
     // 1. completed reads -> state 3 (complete) -> records handed over once their job may be staged (ready)
     for (Buf& b : m.bufs) {
-        if (b.state == 1 && b.run.host()) {                 // host run: complete when every record is filled
+        if (b.state == 1 && b.run.host()) {
             if (m.remaining[(size_t)(&b - &m.bufs[0])].load(std::memory_order_acquire) != 0) continue;
             st_.sec_host += b.t.sec();
             st_.host_records += b.run.ids.size();
@@ -297,19 +317,23 @@ bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, con
             m.n_host--;
             b.state = 3;
         } else if (b.state == 1) {
-            if (b.due > 0 && b.t.sec() < b.due) continue;       // IoDebug: completion observed late
-            DWORD got = 0;
-            if (!GetOverlappedResult(m.h[(size_t)b.run.shard], &b.ov, &got, FALSE)) {
-                DWORD err = GetLastError();
-                if (err == ERROR_IO_INCOMPLETE) continue;
-                if (err != ERROR_HANDLE_EOF) die("ExpertReader: read of shard %d at %llu failed (error %lu)", b.run.shard, (unsigned long long)b.aligned, err);
+            if (!b.io_done) continue;
+            if (b.due > 0 && b.t.sec() < b.due) continue;
+            const plat::IoCompletion& c = b.io_comp;
+            if (!c.ok && !c.eof) {
+                die("ExpertReader: read of shard %d at %llu failed (%s)", b.run.shard,
+                    (unsigned long long)b.aligned, plat::error_string(c.err).c_str());
             }
             const u64 need = b.run.off + (u64)b.run.ids.size() * m.rec - b.aligned;
-            if ((u64)got < need) die("ExpertReader: short read of shard %d at %llu: %lu bytes, %llu needed", b.run.shard, (unsigned long long)b.aligned, got, (unsigned long long)need);
-            st_.bytes += got;
+            if ((u64)c.bytes < need) {
+                die("ExpertReader: short read of shard %d at %llu: %u bytes, %llu needed",
+                    b.run.shard, (unsigned long long)b.aligned, c.bytes, (unsigned long long)need);
+            }
+            st_.bytes += c.bytes;
             st_.sec_busy += b.t.sec();
             m.last_done = m.clock.sec();
             st_.records += b.run.ids.size();
+            b.io_done = false;
             b.state = 3;
         }
         if (b.state != 3 || (ready && !ready(b.run.job))) continue;
@@ -339,16 +363,12 @@ bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, con
         { std::lock_guard<std::mutex> lk(m.mu); m.keeps.insert(m.keeps.end(), k.begin(), k.end()); }
         m.cv.notify_all();
     }
-    // 3. issue: SSD requests in FIFO order up to `inflight`, host runs in FIFO order up to hs.inflight (two separate
-    //    budgets: a host run takes no SSD request slot; both share the buffers)
+    // 3. issue SSD and host requests
     int n_reading = 0;
     for (Buf& b : m.bufs) n_reading += b.state == 1 && !b.run.host();
     size_t scan = 0;
     for (Buf& b : m.bufs) {
         if (b.state != 0) continue;
-        // the first queued run whose kind still has budget, among the runs of the EARLIEST job still queued (: a
-        // later job is never issued while an earlier one has runs left, whatever their kind: completed buffers of a job
-        // that may not be staged yet are held, and must never starve the job before it of buffers)
         while (scan < m.todo.size()) {
             if (m.todo[scan].job != m.todo[0].job) { scan = m.todo.size(); break; }
             const bool h = m.todo[scan].host();
@@ -379,25 +399,29 @@ bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, con
         if (len > m.buf_bytes) die("ExpertReader: request of %llu bytes exceeds the buffer", (unsigned long long)len);
         u64 at = b.aligned;
         b.due = 0;
-        if (m.dbg.delay_ms > 0 || m.dbg.jitter_ms > 0) {     // IoDebug
+        if (m.dbg.delay_ms > 0 || m.dbg.jitter_ms > 0) {
             m.rng = m.rng * 1664525u + 1013904223u;
             b.due = (m.dbg.delay_ms + (m.dbg.jitter_ms > 0 ? (int)((m.rng >> 8) % (u32)(m.dbg.jitter_ms + 1)) : 0)) * 1e-3;
         }
-        if ((long long)st_.requests == m.dbg.fail_request) at += 1;                       // not sector-aligned: ReadFile fails
+        if ((long long)st_.requests == m.dbg.fail_request) at += 1;
         if ((long long)st_.requests == m.dbg.short_request) {
-            if (len > kSector) len -= kSector;                                            // one sector short
-            else at = (m.fsize[(size_t)b.run.shard] + kSector - 1) & ~(kSector - 1);     // at EOF: nothing is read
+            if (len > kSector) len -= kSector;
+            else at = (m.fsize[(size_t)b.run.shard] + kSector - 1) & ~(kSector - 1);
         }
-        memset(&b.ov, 0, sizeof b.ov);
-        b.ov.Offset = (DWORD)(at & 0xFFFFFFFFu);
-        b.ov.OffsetHigh = (DWORD)(at >> 32);
-        ResetEvent(b.ev);
-        b.ov.hEvent = b.ev;
+        b.io_done = false;
         b.t.reset();
         if (m.first_issue < 0) m.first_issue = m.clock.sec();
-        if (!ReadFile(m.h[(size_t)b.run.shard], b.p, (DWORD)len, nullptr, &b.ov)) {
-            DWORD err = GetLastError();
-            if (err != ERROR_IO_PENDING && err != ERROR_HANDLE_EOF) die("ExpertReader: ReadFile shard %d at %llu, %llu bytes failed (error %lu)", b.run.shard, (unsigned long long)b.aligned, (unsigned long long)len, err);
+        plat::IoRequest req{};
+        req.file = m.h[(size_t)b.run.shard];
+        req.offset = at;
+        req.buf = b.p;
+        req.len = (uint32_t)len;
+        req.user_key = kKeySsd;
+        req.user_ptr = &b;
+        req.is_write = false;
+        if (!m.ioq.submit(req)) {
+            die("ExpertReader: async read submit shard %d at %llu, %llu bytes failed",
+                b.run.shard, (unsigned long long)b.aligned, (unsigned long long)len);
         }
         b.state = 1;
         st_.requests++;
@@ -408,24 +432,23 @@ bool ExpertReader::service_jobs(const OnRecord& on_record, const Done& done, con
     return n_reading == 0 && m.n_host == 0 && m.todo.empty();
 }
 
-void ExpertReader::wait_any(int ms, void* extra) {
-    HANDLE hs[64];
-    DWORD n = 0;
-    if (extra) {                                               // the I/O thread of the pass
-        hs[n++] = (HANDLE)extra;
-        bool copying = false;
-        for (Buf& b : m_->bufs) copying = copying || b.state == 2;
-        if (copying && m_->timer) {                            // a copy completes without an event: look again in 0.2 ms
-            LARGE_INTEGER due;
-            due.QuadPart = -2000;
-            if (SetWaitableTimer(m_->timer, &due, 0, nullptr, nullptr, FALSE)) hs[n++] = m_->timer;
-        } else if (copying) ms = std::min(ms, 1);
+void ExpertReader::wait_any(int ms) {
+    if (m_->dbg.delay_ms > 0 || m_->dbg.jitter_ms > 0) {
+        plat::sleep_ms(1);
+        return;
     }
-    if (m_->n_host > 0 || m_->n_keep > 0) hs[n++] = m_->host_ev;      // a host run completes, or a held buffer is free
-    for (Buf& b : m_->bufs) if (b.state == 1 && !b.run.host() && n < 64) hs[n++] = b.ev;
-    if (n && (m_->dbg.delay_ms > 0 || m_->dbg.jitter_ms > 0)) { Sleep(1); return; }   // the events are already signalled
-    if (n) WaitForMultipleObjects(n, hs, FALSE, (DWORD)ms);
-    else Sleep(0);
+    bool copying = false;
+    for (const Buf& b : m_->bufs) copying = copying || b.state == 2;
+    int eff_ms = copying ? std::min(ms, 1) : ms;
+    plat::IoCompletion c{};
+    if (m_->ioq.poll_completion(&c, eff_ms)) {
+        m_->record_completion(c);
+        m_->drain_io_nonblocking();
+    }
+}
+
+void ExpertReader::wake() {
+    m_->ioq.post_user(kKeyWake, nullptr);
 }
 
 // ---- single set (schedule 0): job 0
@@ -451,10 +474,11 @@ double ExpertReader::drain(const std::function<void(int, const u8*)>& on_record,
 
 void ExpertReader::quiesce_jobs(const Done& done) {
     for (;;) {
+        m_->drain_io_nonblocking();
         bool busy = false;
         for (Buf& b : m_->bufs) {
             if (b.state == 1 && b.run.host()) { m_->wait_host(b); die("ExpertReader::quiesce: a host run is still in flight"); }
-            if (b.state == 1) { DWORD got = 0; GetOverlappedResult(m_->h[(size_t)b.run.shard], &b.ov, &got, TRUE); die("ExpertReader::quiesce: a read is still in flight"); }
+            if (b.state == 1) { m_->wait_ssd_inflight(); die("ExpertReader::quiesce: a read is still in flight"); }
             if (b.state == 3) die("ExpertReader::quiesce: a completed request of job %d was never handed over", b.run.job);
             if (b.state == 2) {
                 bool all = true;
@@ -463,7 +487,7 @@ void ExpertReader::quiesce_jobs(const Done& done) {
             }
         }
         if (!busy) return;
-        Sleep(0);
+        plat::yield_thread();
     }
 }
 void ExpertReader::quiesce(const std::function<bool(int)>& done) { quiesce_jobs([&](int, int e) { return done(e); }); }

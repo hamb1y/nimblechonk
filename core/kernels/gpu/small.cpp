@@ -6,9 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
-#define NOMINMAX
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform/dl.h"
 
 namespace nc::gpu {
 namespace {
@@ -632,11 +630,11 @@ extern "C" __global__ void __launch_bounds__(256) argmax_s2(const float* __restr
 )KS";
 
 int func_max_threads(Fn f) {
-    typedef int(__stdcall* GetAttr)(int*, int, void*);
+    typedef int(NC_STDCALL* GetAttr)(int*, int, void*);
     static GetAttr get = nullptr;
     if (!get) {
-        HMODULE h = GetModuleHandleA("nvcuda.dll");
-        get = h ? (GetAttr)(void*)GetProcAddress(h, "cuFuncGetAttribute") : nullptr;
+        plat::LibHandle h = plat::dl_open("nvcuda");
+        get = h ? (GetAttr)plat::dl_sym(h, "cuFuncGetAttribute") : nullptr;
         if (!get) die("small: cuFuncGetAttribute not found (gpu::init() not called?)");
     }
     int v = 0;

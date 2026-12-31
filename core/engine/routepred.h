@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 #include "common/base.h"
-#include "load/json.h"      // widen_path
+#include "platform/fs.h"
 
 namespace nc {
 struct RoutePred {
@@ -32,13 +32,13 @@ struct RoutePred {
     alignas(64) f32 s[2][E];
     // false with *why: missing, damaged or of another size; the object is then not to be used
     bool load(const std::string& path, std::string* why) {
-        std::unique_ptr<FILE, int (*)(FILE*)> file(_wfopen(widen_path(path).c_str(), L"rb"), fclose);
+        std::unique_ptr<FILE, int (*)(FILE*)> file(plat::fopen_utf8(path, "rb"), fclose);
         FILE* const f = file.get();
         if (!f) { *why = "the file cannot be opened"; return false; }
         char m[4];
         if (fread(m, 1, 4, f) != 4 || memcmp(m, "WMP1", 4) || fread(&rank, 4, 1, f) != 1 || rank < 8 || rank > E || rank % 8) { *why = "it is not such a map"; return false; }
         const size_t head = 8 + 4 * ((size_t)E + (size_t)(H + E) * (size_t)rank), size = head + sizeof(Ord) * (size_t)(O - 1);
-        if (_fseeki64(f, 0, SEEK_END) || _ftelli64(f) != (i64)size || _fseeki64(f, 8, SEEK_SET)) { *why = strf("its size is not %zu bytes", size); return false; }
+        if (plat::fseek64(f, 0, SEEK_END) || plat::ftell64(f) != (i64)size || plat::fseek64(f, 8, SEEK_SET)) { *why = strf("its size is not %zu bytes", size); return false; }
         c0.resize(E); U.resize((size_t)H * (size_t)rank); P.resize((size_t)rank * E); t.resize(O - 1);
         auto finite = [](const f32* v, size_t n) { for (size_t i = 0; i < n; i++) if (!std::isfinite(v[i])) return false; return true; };
         bool ok = fread(c0.data(), 4, E, f) == E && fread(U.data(), 4, U.size(), f) == U.size() && fread(P.data(), 4, P.size(), f) == P.size() &&

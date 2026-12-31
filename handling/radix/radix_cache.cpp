@@ -786,7 +786,7 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
     return true;
 }
 
-bool RadixCache::restore_disk_entry(Engine& eng, DFlash2Gen* dflash, u64 target_hash,
+bool RadixCache::restore_disk_entry(Engine& eng, u64 target_hash,
                                     bool restore_conv_tail, const Tekken* tok, int eos_id,
                                     const std::vector<ChatMessage>* msgs,
                                     std::vector<int>* ids_out, size_t* common_out) {
@@ -810,7 +810,6 @@ bool RadixCache::restore_disk_entry(Engine& eng, DFlash2Gen* dflash, u64 target_
     std::string p = entry_path(target_hash);
     if (session_load(p, ensure_identity(), eng.gdp_cores(), eng.attn_cores(), &meta, &err, lopt, &lst)) {
         eng.restore_pos(meta.pos);
-        if (dflash) dflash->reset();
         if (eng.kv_stats().handovers == ho0) eng.regrow_slab();
         kv_ids = disk_entries_[(size_t)idx].ids;
         recent_convs_.clear();
@@ -849,7 +848,7 @@ bool RadixCache::restore_disk_entry(Engine& eng, DFlash2Gen* dflash, u64 target_
     disk_entries_.erase(disk_entries_.begin() + (ptrdiff_t)idx);
     save_disk_index();
     if (err.find("the model state was reset") != std::string::npos) {
-        clear(&eng, dflash);
+        clear(&eng);
     }
     return false;
 }
@@ -943,9 +942,8 @@ size_t RadixCache::evict_ram_checkpoints(size_t keep_count, bool keep_root_only)
     return evicted;
 }
 
-void RadixCache::clear(Engine* eng, DFlash2Gen* dflash) {
+void RadixCache::clear(Engine* eng) {
     if (eng) eng->reset();
-    if (dflash) dflash->reset();
     kv_ids.clear();
     root_ = std::make_unique<RadixNode>();
     recent_convs_.clear();
@@ -995,11 +993,11 @@ void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label
     }
 }
 
-size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
+size_t RadixCache::resolve_prefix_ids(Engine& eng,
                                       const std::vector<int>& ids, bool reuse_kv,
                                       std::string& mode_out) {
     if (!reuse_kv || !opts.enabled || ids.empty()) {
-        clear(&eng, dflash);
+        clear(&eng);
         mode_out = "cold-reset";
         last_mode = mode_out;
         return 0;
@@ -1045,7 +1043,7 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
     if (best_disk >= 0) {
         const u64 target_hash = disk_entries_[(size_t)best_disk].prefix_hash;
         size_t restored = 0;
-        if (restore_disk_entry(eng, dflash, target_hash, false, nullptr, 0, nullptr, nullptr, &restored)) {
+        if (restore_disk_entry(eng, target_hash, false, nullptr, 0, nullptr, nullptr, &restored)) {
             mode_out = "nvme-radix";
             last_mode = mode_out;
             return restored;
@@ -1064,7 +1062,6 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
             spill_live_to_disk(eng);
         }
         eng.rewind(best_ram->state, (int)best_ram->depth);
-        if (dflash) dflash->rewind((int)best_ram->depth);
         trie_reconstruct_ids(best_ram, kv_ids);
         // Trim recent_convs_ deeper than the rewind point
         while (!recent_convs_.empty() && recent_convs_.back().pre_gen_pos > best_ram->depth) {
@@ -1085,13 +1082,13 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng, DFlash2Gen* dflash,
             fprintf(stderr, "radix: %s\n", note.c_str());
         }
     }
-    clear(&eng, dflash);
+    clear(&eng);
     mode_out = "cold-reset";
     last_mode = mode_out;
     return 0;
 }
 
-std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const Tekken& tok, int eos_id,
+std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eos_id,
                                           const std::vector<ChatMessage>& msgs, const std::string& effort,
                                           const std::string& tools_json, size_t& common_out,
                                           std::string& mode_out) {
@@ -1131,7 +1128,6 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
 
             // Rewind ONLY to the pre-generation checkpoint of turn `ri`, preserving all earlier KV & [THINK]!
             eng.rewind(anchor->state, (int)anchor->depth);
-            if (dflash) dflash->rewind((int)anchor->depth);
             trie_reconstruct_ids(anchor, kv_ids);
             anchor->hits++;
             anchor->last_used = ++ckpt_clock;
@@ -1190,7 +1186,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
             const u64 target_hash = disk_entries_[(size_t)best_disk].prefix_hash;
             std::vector<int> nvme_ids;
             size_t nvme_common = 0;
-            if (restore_disk_entry(eng, dflash, target_hash, true, &tok, eos_id, &msgs, &nvme_ids, &nvme_common)) {
+            if (restore_disk_entry(eng, target_hash, true, &tok, eos_id, &msgs, &nvme_ids, &nvme_common)) {
                 common_out = nvme_common;
                 mode_out = "nvme-msg-continue";
                 last_mode = mode_out;
@@ -1201,7 +1197,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
         }
     }
 
-    common_out = resolve_prefix_ids(eng, dflash, ids, true, mode_out);
+    common_out = resolve_prefix_ids(eng, ids, true, mode_out);
     if (!last_miss_reason_.empty()) {
         fprintf(stderr, "radix: msg-continue miss (%s) -> %s %zu/%zu tok\n",
                 last_miss_reason_.c_str(), mode_out.c_str(), common_out, ids.size());

@@ -7,10 +7,13 @@
 #include <thread>
 
 #include <nmmintrin.h>
-#include <windows.h>
 
 #include "load/ckpt.h"
 #include "load/json.h"
+#include "platform/cpu.h"
+#include "platform/fs.h"
+#include "platform/io.h"
+#include "platform/platform.h"
 
 namespace nc {
 
@@ -184,11 +187,8 @@ u64 session_file_bytes(const std::vector<gpu::GdpCore*>& gdp, const std::vector<
 }
 
 // ------------------------------------------------------------------------------------------------ files
-static std::string win_err(DWORD e) {
-    char buf[256] = {0};
-    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0, buf, sizeof buf, nullptr);
-    while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '.')) buf[--n] = 0;
-    return strf("error %lu: %s", (unsigned long)e, buf);
+static std::string os_err(uint32_t e) {
+    return strf("error %u: %s", e, plat::error_string(e).c_str());
 }
 
 static u8* host_alloc(size_t n) { return gpu::is_init() ? (u8*)gpu::alloc_pinned(n) : (u8*)aligned_malloc(n, 4096); }
@@ -212,7 +212,7 @@ class Pipe {
   public:
     struct Rec { u64 off, bytes; };
 
-    Pipe(HANDLE h, size_t max_record, bool unbuffered) : h_(h), unbuf_(unbuffered), cap_(up_blk(max_record) + 2 * BLK) {
+    Pipe(plat::FileHandle h, size_t max_record, bool unbuffered) : h_(h), unbuf_(unbuffered), cap_(up_blk(max_record) + 2 * BLK) {
         for (int i = 0; i < 2; i++) {
             raw_[i] = host_alloc(cap_ + BLK);
             buf_[i] = (u8*)(((uintptr_t)raw_[i] + BLK - 1) & ~(uintptr_t)(BLK - 1));
@@ -225,7 +225,7 @@ class Pipe {
     // ---- writer
     void start_writer(long long fail_after) {
         fail_after_ = fail_after;
-        th_ = std::thread([this] { nc_platform_unpin_thread(); write_loop(); });
+        th_ = std::thread([this] { plat::unpin_current_thread(); write_loop(); });
     }
     u8* reserve(size_t n) {                            // room for a record of n <= max_record bytes; nullptr after an error
         if (fill_ + n > cap_ && !hand_over(false)) return nullptr;
@@ -249,7 +249,7 @@ class Pipe {
     // ---- reader
     void start_reader(std::vector<Rec> recs) {
         recs_ = std::move(recs);
-        th_ = std::thread([this] { nc_platform_unpin_thread(); read_loop(); });
+        th_ = std::thread([this] { plat::unpin_current_thread(); read_loop(); });
     }
     const u8* next(size_t* n, std::string* err) {     // the next record; nullptr on a read error
         std::unique_lock<std::mutex> lk(mu_);
@@ -309,13 +309,13 @@ class Pipe {
             }
             size_t at = 0;
             while (at < n) {
-                DWORD want = (DWORD)std::min<size_t>(n - at, (size_t)1 << 30), got = 0;
+                uint32_t want = (uint32_t)std::min<size_t>(n - at, (size_t)1 << 30), got = 0, err = 0;
                 if (fail_after_ >= 0 && (long long)(done + want) > fail_after_) {
                     fail(strf("write failed after %llu bytes (simulated failure)", (unsigned long long)done));
                     return;
                 }
-                if (!WriteFile(h_, buf_[k] + at, want, &got, nullptr) || got != want) {
-                    fail("write failed: " + win_err(GetLastError()));
+                if (plat::write_sync(h_, buf_[k] + at, want, &got, &err) != plat::IoStatus::Ok || got != want) {
+                    fail("write failed: " + os_err(err));
                     return;
                 }
                 at += got; done += got;
@@ -339,15 +339,9 @@ class Pipe {
             size_t at = 0;
             while (at < need) {
                 const u64 o = a0 + at;
-                OVERLAPPED ov;
-                memset(&ov, 0, sizeof ov);
-                ov.Offset = (DWORD)o; ov.OffsetHigh = (DWORD)(o >> 32);
-                DWORD got = 0;
-                if (!ReadFile(h_, buf_[k] + at, (DWORD)std::min<size_t>(want - at, (size_t)1 << 30), &got, &ov)) {
-                    const DWORD e = GetLastError();
-                    if (e != ERROR_HANDLE_EOF) { fail("read failed: " + win_err(e)); return; }
-                    got = 0;
-                }
+                uint32_t got = 0, err = 0;
+                plat::IoStatus st = plat::pread_exact(h_, o, buf_[k] + at, (uint32_t)std::min<size_t>(want - at, (size_t)1 << 30), &got, &err);
+                if (st == plat::IoStatus::Error) { fail("read failed: " + os_err(err)); return; }
                 if (got == 0) { fail(strf("unexpected end of file at offset %llu", (unsigned long long)o)); return; }
                 at += got;                                             // a short read ends on a sector boundary or at the end of the file
             }
@@ -357,7 +351,7 @@ class Pipe {
         }
     }
 
-    HANDLE h_;
+    plat::FileHandle h_;
     const bool unbuf_;
     const size_t cap_;                   // usable bytes of a buffer (whole blocks)
     u8* raw_[2] = {nullptr, nullptr};
@@ -400,20 +394,18 @@ static void att_ptrs(const Hdr& h, int rows, u8* base, void** p) {
 static bool fail_with(std::string* err, const std::string& m) { if (err) *err = m; return false; }
 
 // Writes the whole temporary file (deleted on failure).
-static bool write_tmp(const std::wstring& wtmp, const std::string& tmp, const Hdr& h, const Plan& plan, const SessionMeta& meta,
+static bool write_tmp(const std::string& tmp, const Hdr& h, const Plan& plan, const SessionMeta& meta,
                       const std::vector<gpu::GdpCore*>& gdp, const std::vector<gpu::AttCore*>& att, bool unbuf,
                       const SessionSaveOpts& opts, std::string* msg, double* sec_flush) {
-    HANDLE f = CreateFileW(wtmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | (unbuf ? FILE_FLAG_NO_BUFFERING : 0), nullptr);
-    if (f == INVALID_HANDLE_VALUE) { *msg = strf("cannot create %s (%s)", tmp.c_str(), win_err(GetLastError()).c_str()); return false; }
-    auto set_size = [&] {
-        FILE_END_OF_FILE_INFO eof;
-        eof.EndOfFile.QuadPart = (LONGLONG)plan.file_bytes;
-        return SetFileInformationByHandle(f, FileEndOfFileInfo, &eof, sizeof eof) != 0;
-    };
+    uint32_t err = 0;
+    plat::FileHandle f = plat::open_file(tmp,
+        plat::OPEN_WRITE | plat::OPEN_CREATE_ALWAYS | plat::OPEN_SEQUENTIAL | plat::OPEN_EXCLUSIVE |
+        (unbuf ? plat::OPEN_DIRECT : 0u), nullptr, &err);
+    if (!f) { *msg = strf("cannot create %s (%s)", tmp.c_str(), os_err(err).c_str()); return false; }
+    auto set_size = [&] { return plat::set_file_size(f, plan.file_bytes); };
     // preallocate: fewer metadata updates while writing, and a full disk shows up before anything is written
     bool ok = set_size();
-    if (!ok) *msg = strf("cannot size %s to %llu bytes (%s)", tmp.c_str(), (unsigned long long)plan.file_bytes, win_err(GetLastError()).c_str());
+    if (!ok) *msg = strf("cannot size %s to %llu bytes (%s)", tmp.c_str(), (unsigned long long)plan.file_bytes, os_err(plat::last_error()).c_str());
     if (ok) {
         Pipe pipe(f, std::max<size_t>(plan.max_piece + 4, HDR_BYTES), unbuf);
         pipe.start_writer(opts.dbg_fail_after);
@@ -438,12 +430,12 @@ static bool write_tmp(const std::wstring& wtmp, const std::string& tmp, const Hd
         ok = pipe.finish(msg);
     }
     // unbuffered: the last block was written whole; cut the padding off
-    if (ok && unbuf && !set_size()) { ok = false; *msg = "cannot set the final file size (" + win_err(GetLastError()) + ")"; }
+    if (ok && unbuf && !set_size()) { ok = false; *msg = "cannot set the final file size (" + os_err(plat::last_error()) + ")"; }
     Timer tf;
-    if (ok && opts.durable && !FlushFileBuffers(f)) { ok = false; *msg = "flush failed: " + win_err(GetLastError()); }
-    CloseHandle(f);
+    if (ok && opts.durable && !plat::flush_file(f)) { ok = false; *msg = "flush failed: " + os_err(plat::last_error()); }
+    plat::close_file(f);
     *sec_flush = tf.sec();
-    if (!ok) DeleteFileW(wtmp.c_str());
+    if (!ok) plat::remove_file(tmp);
     return ok;
 }
 
@@ -487,22 +479,22 @@ bool session_save(const std::string& path, u64 identity, const SessionMeta& meta
     // One fixed temporary name per session file: a leftover of a killed process is replaced, never accumulated. It is
     // opened without sharing, so two processes saving to the same path at once cannot interleave (the second fails).
     const std::string tmp = path + ".tmp";
-    const std::wstring wtmp = widen_path(tmp), wpath = widen_path(path);
     std::string msg;
     double sec_flush = 0;
     bool unbuf = opts.unbuffered;
-    bool ok = write_tmp(wtmp, tmp, h, plan, meta, gdp, att, unbuf, opts, &msg, &sec_flush);
+    bool ok = write_tmp(tmp, h, plan, meta, gdp, att, unbuf, opts, &msg, &sec_flush);
     if (!ok && unbuf && opts.dbg_fail_after < 0) {          // a volume may refuse unbuffered access: once more through the cache
         unbuf = false;
         std::string msg2;
-        ok = write_tmp(wtmp, tmp, h, plan, meta, gdp, att, false, opts, &msg2, &sec_flush);
+        ok = write_tmp(tmp, h, plan, meta, gdp, att, false, opts, &msg2, &sec_flush);
         if (!ok) msg = msg2;
     }
     if (!ok) return fail_with(err, "session_save: " + path + ": " + msg);
     Timer tr;
-    if (!MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        msg = strf("cannot rename %s to %s (%s)", tmp.c_str(), path.c_str(), win_err(GetLastError()).c_str());
-        DeleteFileW(wtmp.c_str());
+    uint32_t rerr = 0;
+    if (!plat::replace_file(tmp, path, &rerr)) {
+        msg = strf("cannot rename %s to %s (%s)", tmp.c_str(), path.c_str(), os_err(rerr).c_str());
+        plat::remove_file(tmp);
         return fail_with(err, "session_save: " + path + ": " + msg);
     }
     if (stats) {
@@ -513,23 +505,25 @@ bool session_save(const std::string& path, u64 identity, const SessionMeta& meta
 }
 
 // ------------------------------------------------------------------------------------------------ load
-static HANDLE open_read(const std::string& path, bool unbuffered) {
-    return CreateFileW(widen_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | (unbuffered ? FILE_FLAG_NO_BUFFERING : 0), nullptr);
+static plat::FileHandle open_read(const std::string& path, bool unbuffered, uint32_t* err = nullptr) {
+    return plat::open_file(path,
+        plat::OPEN_READ | plat::OPEN_EXISTING | plat::OPEN_SEQUENTIAL | (unbuffered ? plat::OPEN_DIRECT : 0u),
+        nullptr, err);
 }
 
 // Opens the file and validates the header in isolation (magic, version, CRC, sizes, internal consistency). Nothing
 // proportional to the sizes the header announces is allocated or looped over before they are known to add up to the
 // real file size.
-static bool open_checked(const std::string& path, HANDLE* fh, Hdr* h, Plan* plan, std::string* err) {
-    HANDLE f = open_read(path, false);
-    if (f == INVALID_HANDLE_VALUE) return fail_with(err, strf("cannot open %s (%s)", path.c_str(), win_err(GetLastError()).c_str()));
-    auto bad = [&](const std::string& m) { CloseHandle(f); return fail_with(err, path + ": " + m); };
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(f, &sz)) return bad("cannot get the file size (" + win_err(GetLastError()) + ")");
-    if ((u64)sz.QuadPart < HDR_BYTES) return bad(strf("not a session file (%lld bytes, shorter than the header)", (long long)sz.QuadPart));
-    DWORD got = 0;
-    if (!ReadFile(f, h, HDR_BYTES, &got, nullptr) || got != HDR_BYTES) return bad("cannot read the header (" + win_err(GetLastError()) + ")");
+static bool open_checked(const std::string& path, plat::FileHandle* fh, Hdr* h, Plan* plan, std::string* err) {
+    uint32_t oerr = 0;
+    plat::FileHandle f = open_read(path, false, &oerr);
+    if (!f) return fail_with(err, strf("cannot open %s (%s)", path.c_str(), os_err(oerr).c_str()));
+    auto bad = [&](const std::string& m) { plat::close_file(f); return fail_with(err, path + ": " + m); };
+    uint64_t sz = 0;
+    if (!plat::file_size(f, &sz)) return bad("cannot get the file size (" + os_err(plat::last_error()) + ")");
+    if (sz < HDR_BYTES) return bad(strf("not a session file (%llu bytes, shorter than the header)", (unsigned long long)sz));
+    uint32_t got = 0, rerr = 0;
+    if (plat::read_sync(f, h, HDR_BYTES, &got, &rerr) != plat::IoStatus::Ok || got != HDR_BYTES) return bad("cannot read the header (" + os_err(rerr) + ")");
     if (memcmp(h->magic, MAGIC, 8) != 0) return bad("not a session file (bad magic)");
     if (h->version != SESSION_VERSION) return bad(strf("session format version %u, this build reads version %u", h->version, SESSION_VERSION));
     if (h->header_bytes != HDR_BYTES) return bad(strf("header of %u bytes, expected %u", h->header_bytes, HDR_BYTES));
@@ -553,10 +547,10 @@ static bool open_checked(const std::string& path, HANDLE* fh, Hdr* h, Plan* plan
     if (h->n_att > 0 && h->rows_per_chunk != (u32)std::max<u64>(1, h->piece_bytes / bpt)) return bad("inconsistent header (rows per chunk)");
     u64 total = 0;
     if (!plan_bytes(*h, &total) || total != h->file_bytes) return bad("inconsistent header (file size)");
-    if ((u64)sz.QuadPart < h->file_bytes)
-        return bad(strf("truncated: %lld bytes, the header announces %llu", (long long)sz.QuadPart, (unsigned long long)h->file_bytes));
-    if ((u64)sz.QuadPart > h->file_bytes)
-        return bad(strf("%lld bytes, the header announces %llu (trailing data)", (long long)sz.QuadPart, (unsigned long long)h->file_bytes));
+    if (sz < h->file_bytes)
+        return bad(strf("truncated: %llu bytes, the header announces %llu", (unsigned long long)sz, (unsigned long long)h->file_bytes));
+    if (sz > h->file_bytes)
+        return bad(strf("%llu bytes, the header announces %llu (trailing data)", (unsigned long long)sz, (unsigned long long)h->file_bytes));
     *plan = make_plan(*h);                 // at most ~file size / 2 KB pieces
     NC_ASSERT(plan->file_bytes == h->file_bytes);
     *fh = f;
@@ -578,15 +572,15 @@ static void to_info(const Hdr& h, SessionInfo* in) {
 }
 
 bool session_peek(const std::string& path, SessionInfo* info, std::string* err) {
-    HANDLE f; Hdr h; Plan plan;
+    plat::FileHandle f{}; Hdr h; Plan plan;
     if (!open_checked(path, &f, &h, &plan, err)) return false;
-    CloseHandle(f);
+    plat::close_file(f);
     if (info) to_info(h, info);
     return true;
 }
 
 // Streams the pieces; `apply` == false only verifies the CRCs.
-static bool stream_pieces(HANDLE f, bool unbuf, const Hdr& h, const Plan& plan, bool apply, const std::vector<gpu::GdpCore*>& gdp,
+static bool stream_pieces(plat::FileHandle f, bool unbuf, const Hdr& h, const Plan& plan, bool apply, const std::vector<gpu::GdpCore*>& gdp,
                           const std::vector<gpu::AttCore*>& att, SessionMeta* m, int vocab, std::string* msg) {
     std::vector<Pipe::Rec> recs;
     recs.reserve(plan.pieces.size());
@@ -634,13 +628,13 @@ bool session_load(const std::string& path, u64 identity, const std::vector<gpu::
                   const std::vector<gpu::AttCore*>& att, SessionMeta* meta, std::string* err,
                   const SessionLoadOpts& opts, SessionStats* stats) {
     Timer tm;
-    HANDLE f; Hdr h; Plan plan;
+    plat::FileHandle f{}; Hdr h; Plan plan;
     std::string e;
     if (!open_checked(path, &f, &h, &plan, &e)) return fail_with(err, "session_load: " + e);
-    HANDLE d = INVALID_HANDLE_VALUE;                 // second handle for unbuffered reads (f stays open: it pins the file)
+    plat::FileHandle d{};                            // second handle for unbuffered reads (f stays open: it pins the file)
     auto bad = [&](const std::string& m) {
-        if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
-        CloseHandle(f);
+        if (d) plat::close_file(d);
+        plat::close_file(f);
         return fail_with(err, "session_load: " + path + ": " + m);
     };
     if (h.identity != identity)
@@ -680,17 +674,15 @@ bool session_load(const std::string& path, u64 identity, const std::vector<gpu::
     bool unbuf = false;
     if (opts.unbuffered) {
         d = open_read(path, true);
-        if (d != INVALID_HANDLE_VALUE) {
+        if (d) {
             u8* blk = (u8*)aligned_malloc(BLK, BLK);
-            OVERLAPPED ov;
-            memset(&ov, 0, sizeof ov);
-            DWORD got = 0;
-            unbuf = ReadFile(d, blk, (DWORD)BLK, &got, &ov) && got >= HDR_BYTES && memcmp(blk, &h, HDR_BYTES) == 0;
+            uint32_t got = 0;
+            unbuf = plat::pread_exact(d, 0, blk, (uint32_t)BLK, &got) == plat::IoStatus::Ok && got >= HDR_BYTES && memcmp(blk, &h, HDR_BYTES) == 0;
             aligned_free(blk);
-            if (!unbuf) { CloseHandle(d); d = INVALID_HANDLE_VALUE; }
+            if (!unbuf) plat::close_file(d);
         }
     }
-    const HANDLE src = unbuf ? d : f;
+    const plat::FileHandle src = unbuf ? d : f;
     double sec_verify = 0;
     if (opts.verify_first) {
         Timer tv;
@@ -707,8 +699,8 @@ bool session_load(const std::string& path, u64 identity, const std::vector<gpu::
         gpu::sync();
         return bad(e + "; the model state was reset");
     }
-    if (d != INVALID_HANDLE_VALUE) CloseHandle(d);
-    CloseHandle(f);
+    if (d) plat::close_file(d);
+    plat::close_file(f);
     for (size_t i = 0; i < att.size(); i++) NC_ASSERT(gpu::attn_len(att[i]) == h.a_rows[i]);
     if (meta) *meta = std::move(m);
     if (stats) {

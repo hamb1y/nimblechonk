@@ -377,13 +377,8 @@ struct TierOptions {
     bool prefetch_offload = true;    // hand the ReadFile call of a speculative read to an I/O thread (false: measurement only)
     bool prefetch_arm = true;        // with prefetch_yield: prepare one speculative read while real reads are in flight; the
                                      // I/O thread that completes the last real read starts it (measured: better than without)
-    bool prefetch_low_prio = false;  // speculative reads of the expert files go through second handles with the low I/O
-                                     // priority hint (demand reads keep the normal handles); placement only (nc --pf-prio)
-    // demand reads (the misses of a step) from the compact file go through a Windows I/O ring: one submission call per
-    // step, completions taken by the engine thread without an I/O thread in between. Needs Windows 11; anything missing
-    // falls back to the completion port. Same bytes, same checks (nc --miss-io ring|port). The arena is not registered
-    // with the ring: with registered buffers the submission call blocked for milliseconds (measured)
-    bool miss_ring = false;
+    bool prefetch_low_prio = false;  // speculative reads of the compact file go through a second handle with the low I/O
+                                     // priority hint (demand reads keep the normal handle); placement only (nc --pf-prio)
     // the RAM residents among the predicted experts (prefetch) are read ahead into the processor caches by the idle helpers
     // of the CPU pool (cpu/warmlist.h): while this step waits for the SSD, and until the next call. Time only.
     bool warm = false;
@@ -411,34 +406,24 @@ struct TierOptions {
     size_t debug_lock_limit = 0;     // tests only: VirtualLock "fails" beyond this many arena bytes (0 = off)
     size_t debug_ws_limit = 0;       // tests only: the working-set quota is "refused" for more than this many arena bytes (0 = off)
 
-    // ---- the derived expert-record file (docs/EXPFILE.md; see "expert file" above)
-    std::string expfile_path;        // "" = read every expert from the checkpoint shards
-    int expfile_spot = 6;            // records checked against their stored checksum at open (+ the first and the last)
-    u64 expfile_spot_seed = 0;       // 0 = a different pseudo-random choice at every start (tests fix it)
-    bool expfile_verify = false;     // XXH64 of EVERY record read from the file against the table, on the I/O thread,
-                                     // before the record is used; a mismatch: the expert is read again from the shards
-                                     // and the file is not used any more (diagnostics; measured cost: "expert file" above)
-    bool expfile_vram = true;        // the initial fill of the VRAM slab also reads the file (record -> canonical by
-                                     // CpuExperts::from_record on the I/O threads); false: the slab is filled from the shards
+    // ---- split reads & fault injection
     int miss_split = 1;              // a miss that is ALONE (the only miss of its step and no other read in
-                                     // flight) is read FROM THE EXPERT FILE as this many concurrent pieces of whole sectors
+                                     // flight) is read FROM THE COMPACT FILE as this many concurrent pieces of whole sectors
                                      // (1..16; 1 = one read). Shard reads are not split ("SPLIT READS" above)
     bool miss_split_all = false;     // split the misses that are not alone too, when they are read from the compact file
     bool miss_split_shards = false;  // tests / measurements only: split a lone miss read from the shards too (measured
                                      // SLOWER: 2.2 ms instead of 0.84 ms per lone miss with 12 pieces)
-    // tests only: the n-th read from the file (1-based, counted over all requests) fails: mode 1 = it is issued past the
-    // end of the file (a real error completion), 2 = it straddles the end (a real short read), 3 = its bytes are
-    // corrupted after the read (one byte flipped: what expfile_verify must catch)
-    u64 debug_xf_fail_at = 0;
-    int debug_xf_fail_mode = 1;
     // tests / fault injection only: finish_y() of a step with at least one miss waits this many milliseconds more before
     // it waits for the reads (a demand read that takes that much longer). 0 = off.
     int debug_miss_delay_ms = 0;
 
-    // ---- compact records in the RAM arena (the version-2 file; see "COMPACT ARENA" above)
-    std::string expfile2_path;       // "" = raw records in the arena (the earlier engine, exactly)
+    // ---- compact records in the RAM arena (experts2.ncx; see "COMPACT ARENA" above)
+    std::string expfile2_path;       // "" = raw records in the arena (read from checkpoint shards)
     int expfile2_spot = 6;           // records checked against their checksum and structure at open (+ the first and the last)
+    u64 expfile2_spot_seed = 0;      // 0 = a different pseudo-random choice at every start (tests fix it)
     bool expfile2_verify = false;    // XXH64 of every compact record read (cx::validate runs on every one anyway)
+    bool expfile2_vram = true;       // the initial fill of the VRAM slab also reads the compact file (cx::to_canonical
+                                     // on the I/O threads); false: the slab is filled from the shards
     // tests only: the n-th read from the compact file (1-based) fails: 1 = past the end (an error), 2 = straddling the end
     // (a short read), 3 = 64 bytes corrupted after the read (caught by expfile2_verify only), 4 = its header corrupted
     // (caught by the structural check)
@@ -527,7 +512,6 @@ class Tiers {
     int  prefetch_outstanding() const;   // predictions queued + speculative reads not yet seen complete by the engine thread
     // TierOptions of the same names, switched between tokens with nothing outstanding (nc abbench)
     void set_prefetch_low_prio(bool on);
-    void set_miss_ring(bool on);
     void set_warm(bool on);
     void set_prefetch_limits(int inflight, int queue);        // TierOptions::prefetch_inflight (at most its value at construction) / prefetch_queue
     void set_promote_stream(bool on);
@@ -745,7 +729,6 @@ class Tiers {
         u64 demote_ram = 0, demote_ssd = 0;            // victims kept in RAM (downloaded) / dropped to the SSD
         u64 promo_settled = 0;       // a demoting victim routed before its record was ready: begin() waited for it
         u64 warm_ids = 0, warm_used = 0;               // RAM residents read ahead (TierOptions::warm), and those of them the step routed
-        u64 ring_reads = 0;          // misses read through the I/O ring (TierOptions::miss_ring)
         u64 back_reads = 0;          // read_back: reads completed or taken over by a step
         u64 back_inflight = 0;       // ... of those, routed while the read was in flight (also in pf_used_inflight)
         double us_gate_cpu = 0, us_gate_ssd = 0;       // gate_wait: steps without / with a read from the SSD
@@ -772,12 +755,7 @@ class Tiers {
         u64 fill_reads = 0;          // their reads completed
         u64 fill_cancelled = 0;      // fills dropped (routed meanwhile, or no free slot any more)
         u64 arena_reduced = 0;       // RAM records given up because the arena could not be pinned whole
-        // ---- expert file and split reads
-        u64 xf_reads = 0;            // reads served by the expert file (misses, prefetches, fills; load_initial excluded)
-        u64 xf_fallbacks = 0;        // file reads that failed (error, short read, checksum) and were re-read from the shards
-        u64 xf_verified = 0;         // records checked by expfile_verify
-        double ms_xf_verify = 0;     // ... I/O-thread time of those checks
-        u64 load_xf = 0;             // load_initial(): experts read from the file
+        // ---- split reads
         u64 misses_alone = 0;        // misses that were the only miss of their step with nothing else in flight at issue
         double ms_io_alone = 0;      // ... their read time (issued -> completion)
         u64 split_reads = 0;         // ... of which read in miss_split pieces
@@ -785,7 +763,7 @@ class Tiers {
         // ---- compact arena
         u64 xf2_reads = 0;           // reads served by the compact file (misses, prefetches, fills; load_initial excluded)
         u64 load_xf2 = 0;            // load_initial(): experts read from the compact file
-        u64 xf2_fallbacks = 0;       // compact-file reads that failed and were re-read from the version-1 file / the shards
+        u64 xf2_fallbacks = 0;       // compact-file reads that failed and were re-read from the shards
         u64 xf2_checked = 0;         // compact records checked after their read (structure; + checksum with expfile2_verify)
         double ms_xf2_check = 0;     // ... I/O-thread time of those checks
         u64 cx_encodes = 0;          // raw records encoded into compact slots (fallback reads, demotions, shrink_vram, rebalance)
@@ -816,12 +794,7 @@ class Tiers {
     // receives the latency of every read (issue -> completion), bytes (optional) the bytes requested.
     // dst (optional) receives the records back to back (gs.size() * expert_bytes).
     double read_bench(const std::vector<int>& gs, int inflight, std::vector<double>* lat_ms = nullptr, u64* bytes = nullptr, u8* dst = nullptr);
-    // the same through the expert file (dies if it is not in use): records, not converted; dst receives RECORDS
-    double read_bench_file(const std::vector<int>& gs, int inflight, std::vector<double>* lat_ms = nullptr, u64* bytes = nullptr, u8* dst = nullptr);
 
-    // expert file: in use now (opened, verified, and no read has failed since); the one-line status printed at start
-    bool expfile_active() const;
-    std::string expfile_status() const;
     // compact arena: the arena holds compact records (decided at construction, for the life of the object); the compact
     // file is in use now (no read has failed since); its one-line status ("" when no compact file was given)
     bool compact_arena() const;

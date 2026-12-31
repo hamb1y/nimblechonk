@@ -5,13 +5,10 @@
 #include <string_view>
 #include <unordered_map>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
-#undef _WIN32_WINNT
-#define _WIN32_WINNT 0x0602                // FILE_STORAGE_INFO
-#endif
-#include <windows.h>
+#include "platform/fs.h"
+#include "platform/io.h"
+#include "platform/mem.h"
+#include "platform/platform.h"
 
 namespace nc {
 
@@ -29,51 +26,35 @@ struct Checkpoint::Impl {
     std::string dir;
     std::vector<std::string> paths;     // full path per shard
     std::vector<std::string> files;     // file name per shard
-    std::vector<HANDLE> handles;        // FILE_FLAG_NO_BUFFERING: no shard is ever read through the system file cache
+    std::vector<plat::FileHandle> handles; // O_DIRECT / FILE_FLAG_NO_BUFFERING
     std::vector<u64> aligns;            // alignment of the reads of each shard
     std::vector<u64> sizes;
     std::vector<TensorInfo> tensors;
     std::unordered_map<std::string_view, u32> by_name;   // views into tensors[i].name (the vector is never resized after open)
 
     ~Impl() {
-        for (HANDLE h : handles)
-            if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        for (plat::FileHandle& h : handles)
+            if (h) plat::close_file(h);
     }
 };
 
 namespace {
 
-// ---- unbuffered reads (FILE_FLAG_NO_BUFFERING). The shards are never read through the system file cache: once a process
-// has read a file through the cache, Windows serialises the unbuffered reads that the expert readers (src/tier,
-// src/prefill/pf_io.cpp) make of the same file, and their rate falls from 6.4 to about 4 GB/s (docs/DESIGN.md).
-// Such reads need offsets, lengths and buffer addresses that are multiples of the sector size, so every range is read as
-// its aligned superset into a private buffer and copied out; the superset of the end of a file may reach past it (the
-// read then returns the bytes up to the end).
-constexpr u64 kMinAlign = 4096;            // logical and physical sectors of 512 and 4096 bytes
+constexpr u64 kMinAlign = 4096;
 constexpr size_t kPiece = (size_t)2 << 20; // bytes per request; a long range keeps kSlots requests in flight
 constexpr int kSlots = 2;
 
-// events and buffers of the calling thread: small ranges (scalars, table rows) use a buffer of their own size
 struct TlsReader {
-    HANDLE ev[kSlots] = {};
     u8* buf[kSlots] = {};
     size_t cap[kSlots] = {};
     ~TlsReader() {
-        for (HANDLE h : ev) if (h) CloseHandle(h);
-        for (u8* p : buf) if (p) VirtualFree(p, 0, MEM_RELEASE);
+        for (u8* p : buf) if (p) plat::vm_free(p);
     }
-    HANDLE event(int i) {
-        if (!ev[i]) {
-            ev[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!ev[i]) die("CreateEvent failed (error %lu)", GetLastError());
-        }
-        return ev[i];
-    }
-    u8* room(int i, size_t n) {            // page-aligned; at least 64 kB
+    u8* room(int i, size_t n) {
         if (cap[i] < n) {
-            if (buf[i]) VirtualFree(buf[i], 0, MEM_RELEASE);
+            if (buf[i]) plat::vm_free(buf[i]);
             cap[i] = (std::max(n, (size_t)65536) + 65535) & ~(size_t)65535;
-            buf[i] = (u8*)VirtualAlloc(nullptr, cap[i], MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            buf[i] = static_cast<u8*>(plat::vm_alloc(cap[i]));
             if (!buf[i]) die("checkpoint: out of memory for a read buffer of %zu bytes", cap[i]);
         }
         return buf[i];
@@ -81,52 +62,32 @@ struct TlsReader {
 };
 
 // [offset, offset + n) of the file into dst (any address). `align`: a power of two, a multiple of the sector size.
-void pread_all(HANDLE h, const char* path, u64 align, u64 offset, u64 n, void* dst) {
+void pread_all(plat::FileHandle h, const char* path, u64 align, u64 offset, u64 n, void* dst) {
     if (n == 0) return;
     thread_local TlsReader tls;
-    struct Req { OVERLAPPED ov{}; u64 at = 0; DWORD len = 0; bool busy = false; } rq[kSlots];
     const u64 a0 = offset & ~(align - 1), a1 = (offset + n + align - 1) & ~(align - 1);
     const size_t piece = std::max<size_t>(kPiece, (size_t)align);
-    u64 next = a0, got_to = a0;            // first byte not requested yet; bytes below got_to are delivered
-    auto issue = [&](int i) {
-        Req& r = rq[i];
-        r.at = next;
-        r.len = (DWORD)std::min<u64>(piece, a1 - next);
-        u8* b = tls.room(i, r.len);
-        memset(&r.ov, 0, sizeof r.ov);
-        r.ov.Offset = (DWORD)(r.at & 0xFFFFFFFFu);
-        r.ov.OffsetHigh = (DWORD)(r.at >> 32);
-        r.ov.hEvent = tls.event(i);
-        if (!ReadFile(h, b, r.len, nullptr, &r.ov)) {
-            const DWORD err = GetLastError();
-            if (err != ERROR_IO_PENDING && err != ERROR_HANDLE_EOF) die("read error in %s at offset %llu (%lu bytes, error %lu)", path, (unsigned long long)r.at, r.len, err);
-            if (err == ERROR_HANDLE_EOF) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)r.at);
+    for (u64 at = a0; at < a1;) {
+        const u32 len = (u32)std::min<u64>(piece, a1 - at);
+        u8* b = tls.room(0, len);
+        u32 got = 0;
+        u32 err = 0;
+        plat::IoStatus st = plat::pread_exact(h, at, b, len, &got, &err);
+        if (st == plat::IoStatus::Error) {
+            die("read error in %s at offset %llu (%u bytes, %s)", path, (unsigned long long)at, len, plat::error_string(err).c_str());
         }
-        r.busy = true;
-        next += r.len;
-    };
-    for (int i = 0; i < kSlots && next < a1; i++) issue(i);
-    for (int i = 0; got_to < a1; i = (i + 1) % kSlots) {      // completions are taken in file order
-        Req& r = rq[i];
-        DWORD got = 0;
-        if (!GetOverlappedResult(h, &r.ov, &got, TRUE)) {
-            const DWORD err = GetLastError();
-            if (err == ERROR_HANDLE_EOF) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)r.at);
-            die("read error in %s at offset %llu (%lu bytes, error %lu)", path, (unsigned long long)r.at, r.len, err);
+        if (st == plat::IoStatus::Eof) {
+            die("unexpected end of file in %s at offset %llu", path, (unsigned long long)at);
         }
-        const u64 lo = std::max(r.at, offset), hi = std::min(r.at + r.len, offset + n);
-        if (r.at + got < hi) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)(r.at + got));
-        memcpy((u8*)dst + (lo - offset), tls.buf[i] + (lo - r.at), (size_t)(hi - lo));
-        got_to = r.at + r.len;
-        if (next < a1) issue(i);
+        const u64 lo = std::max(at, offset), hi = std::min(at + len, offset + n);
+        if (at + got < hi) die("unexpected end of file in %s at offset %llu", path, (unsigned long long)(at + got));
+        memcpy((u8*)dst + (lo - offset), b + (lo - at), (size_t)(hi - lo));
+        at += len;
     }
 }
 
-// the alignment that the volume of the file asks of unbuffered reads
-u64 sector_align(HANDLE h) {
-    FILE_STORAGE_INFO si;
-    if (!GetFileInformationByHandleEx(h, FileStorageInfo, &si, sizeof si)) return kMinAlign;
-    const u64 a = std::max<u64>({kMinAlign, si.LogicalBytesPerSector, si.PhysicalBytesPerSectorForAtomicity});
+u64 sector_align(plat::FileHandle h) {
+    const u64 a = std::max<u64>(kMinAlign, plat::storage_sector_size(h));
     return (a & (a - 1)) || a > kPiece ? kMinAlign : a;
 }
 
@@ -134,14 +95,6 @@ bool ends_with(std::string_view s, std::string_view suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 bool starts_with(std::string_view s, std::string_view prefix) { return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0; }
-
-std::string narrow(const std::wstring& w) {
-    if (w.empty()) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
-    return s;
-}
 
 } // namespace
 
@@ -153,22 +106,14 @@ Checkpoint Checkpoint::open(const std::string& dir_in, const std::string& params
     im.dir = dir_in;
     while (im.dir.size() > 1 && (im.dir.back() == '/' || im.dir.back() == '\\')) im.dir.pop_back();
     if (im.dir.empty()) die("checkpoint: empty directory name");
-    {
-        DWORD attr = GetFileAttributesW(widen_path(im.dir).c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) die("checkpoint: %s is not a directory", im.dir.c_str());
-    }
+    if (!plat::is_directory(im.dir)) die("checkpoint: %s is not a directory", im.dir.c_str());
 
     // ---- list the shards
     {
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileW(widen_path(im.dir + "/*.safetensors").c_str(), &fd);
-        if (fh == INVALID_HANDLE_VALUE) die("checkpoint: no *.safetensors file in %s", im.dir.c_str());
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            std::string f = narrow(fd.cFileName);
-            if (ends_with(f, ".safetensors")) im.files.push_back(f);      // the pattern also matches 8.3 aliases
-        } while (FindNextFileW(fh, &fd));
-        FindClose(fh);
+        for (const plat::DirEntry& de : plat::list_dir(im.dir, "*.safetensors")) {
+            if (de.is_dir) continue;
+            if (ends_with(de.name, ".safetensors")) im.files.push_back(de.name);
+        }
         if (im.files.empty()) die("checkpoint: no *.safetensors file in %s", im.dir.c_str());
         std::sort(im.files.begin(), im.files.end());
     }
@@ -177,17 +122,19 @@ Checkpoint Checkpoint::open(const std::string& dir_in, const std::string& params
     u64 total_bytes = 0;
     for (size_t s = 0; s < im.files.size(); s++) {
         std::string path = im.dir + "/" + im.files[s];
-        HANDLE h = CreateFileW(widen_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
-        if (h == INVALID_HANDLE_VALUE) die("checkpoint: cannot open %s (error %lu)", path.c_str(), GetLastError());
-        LARGE_INTEGER sz;
-        if (!GetFileSizeEx(h, &sz)) die("checkpoint: cannot get the size of %s (error %lu)", path.c_str(), GetLastError());
+        uint32_t err = 0;
+        plat::FileHandle h = plat::open_file(path, plat::OPEN_READ | plat::OPEN_EXISTING | plat::OPEN_DIRECT | plat::OPEN_ASYNC, nullptr, &err);
+        if (!h) die("checkpoint: cannot open %s (%s)", path.c_str(), plat::error_string(err).c_str());
+        uint64_t fsize = 0;
+        if (!plat::file_size(h, &fsize)) {
+            plat::close_file(h);
+            die("checkpoint: cannot get the size of %s (%s)", path.c_str(), plat::error_string(plat::last_error()).c_str());
+        }
         im.paths.push_back(path);
         im.handles.push_back(h);
-        im.sizes.push_back((u64)sz.QuadPart);
+        im.sizes.push_back(fsize);
         const u64 al = sector_align(h);
         im.aligns.push_back(al);
-        u64 fsize = (u64)sz.QuadPart;
         if (fsize < 8) die("checkpoint: %s is too small to be a safetensors file", path.c_str());
         u8 lenb[8];
         pread_all(h, path.c_str(), al, 0, 8, lenb);

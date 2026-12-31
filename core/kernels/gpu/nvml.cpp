@@ -1,5 +1,5 @@
 #include "nvml.h"
-#include <windows.h>
+#include "platform/dl.h"
 #include <mutex>
 #include <stdio.h>
 
@@ -25,22 +25,16 @@ static int g_state = 0;              // 0 = not tried, 1 = open, -1 = not availa
 static nvmlDevice_t g_dev = nullptr;
 static std::string g_name;
 
-template <class T> static void sym(HMODULE h, const char* n, T& fp) { fp = (T)(void*)GetProcAddress(h, n); }
+template <class T> static void sym(plat::LibHandle h, const char* n, T& fp) { fp = (T)plat::dl_sym(h, n); }
 
-static HMODULE load_dll() {
-    // the system folder only (no search of the current or the program folder), then the driver's NVSMI folder
-    HMODULE h = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (h) return h;
-    wchar_t path[MAX_PATH];
-    const DWORD n = ExpandEnvironmentStringsW(L"%ProgramW6432%\\NVIDIA Corporation\\NVSMI\\nvml.dll", path, MAX_PATH);
-    if (n == 0 || n > MAX_PATH || path[0] == L'%') return nullptr;
-    return LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+static plat::LibHandle load_dll() {
+    return plat::dl_open_system("nvml");
 }
 
 static bool open_locked() {
     if (g_state) return g_state > 0;
     g_state = -1;
-    HMODULE h = load_dll();
+    plat::LibHandle h = load_dll();
     if (!h) return false;
     sym(h, "nvmlInit_v2", p_init);
     sym(h, "nvmlDeviceGetHandleByIndex_v2", p_handle);
@@ -91,7 +85,7 @@ static nvmlDevice_t g_mem_dev = nullptr;
 bool memory_open(const char* pci_bus_id) {
     std::lock_guard<std::mutex> g(g_mu);
     if (!open_locked()) return false;
-    HMODULE h = load_dll();              // (loaded already: the same module)
+    plat::LibHandle h = load_dll();              // (loaded already: the same module)
     if (!h) return false;
     sym(h, "nvmlDeviceGetHandleByPciBusId_v2", p_handle_bus);
     sym(h, "nvmlDeviceGetMemoryInfo_v2", p_mem2);

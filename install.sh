@@ -477,8 +477,7 @@ if [[ "$BUILD_FASTFILES" -eq 1 ]]; then
   echo "==> Building compact AVX-512 experts2.ncx arena..."
   mkdir -p "$ROOT/data"
   CKPT=$(python3 -c 'import os,re,pathlib; m=re.search(r"checkpoint:\s*\"([^\"]+)\"", pathlib.Path("'"$CFG_FILE"'").read_text()); print(os.path.expanduser(m.group(1) if m else "~/models/heretic-mxfp4"))')
-  NC_CKPT="$CKPT" "$ROOT/build/xf_expfile" build --out "$ROOT/data/experts.ncx"
-  NC_CKPT="$CKPT" "$ROOT/build/xf_expfile2" build --src "$ROOT/data/experts.ncx" --out "$ROOT/data/experts2.ncx"
+  NC_CKPT="$CKPT" "$ROOT/build/xf_expfile2" build --out "$ROOT/data/experts2.ncx"
   echo "  [ok] Built $ROOT/data/experts2.ncx"
 fi
 

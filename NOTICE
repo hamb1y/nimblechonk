@@ -5,8 +5,7 @@ Copyright (c) 2026 hamb1y
 
 NimbleChonk is a clean Linux-first refactor of ChonkStream with a strict
 core/ + handling/ architecture, YAML configuration, native io_uring O_DIRECT
-streaming, hybrid radix state caching, NemoChonk Strata telemetry panel, and
-DFlash2 speculative decoding support.
+streaming, hybrid radix state caching, and the NemoChonk Strata telemetry panel.
 
 Upstream Attribution — ChonkStream
 Copyright (c) 2026 Straull
@@ -28,14 +27,10 @@ Additional Third-Party Material in NimbleChonk
    Licensed under the SIL Open Font License, Version 1.1.
    Full license text: handling/web/fonts/OFL.txt
 
-2. DFlash2 Speculative Decoding Integration (core/spec/dflash2.*, core/kernels/gpu/dflash2_gpu.*)
-   Model weights are NOT distributed here. Users supply their own local DFlash2
-   checkpoint (config.json + model.safetensors) under its respective license.
-
-3. Linux Async I/O
+2. Linux Async I/O
    Dynamically links against liburing (LGPL-2.1 / MIT) and system POSIX libraries.
 
-4. Model & Unicode Data (inherited from ChonkStream NOTICE)
+3. Model & Unicode Data (inherited from ChonkStream NOTICE)
    - Mistral AI Mistral 5 Nano weights, tekken.json, and params.json are NOT
      distributed in this repository. Users obtain them separately under the
      model's license.

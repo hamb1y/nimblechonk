@@ -11,7 +11,8 @@
 #include "avx2/cpuexp_avx2.h"
 #include "common/cpudispatch.h"
 
-#include <windows.h>
+#include "platform/cpu.h"
+#include "platform/mem.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -445,7 +446,7 @@ void eval_canonical(const u8* cxr, const float* x, float* y, float* hout) {
 namespace {
 struct alignas(64) PadAtomicI32 { std::atomic<int32_t> v{0}; char pad[60]; };
 struct alignas(64) PadAtomicU64 { std::atomic<uint64_t> v{0}; char pad[56]; };
-int64_t qpc_now() { LARGE_INTEGER c; QueryPerformanceCounter(&c); return c.QuadPart; }
+int64_t qpc_now() { return nc::plat::monotonic_ns(); }
 
 using XDigits = ek::XDigits;
 void quantise_x_p2(const float* x, XDigits& q) {
@@ -511,10 +512,10 @@ struct Pool::Impl {
     Worker* workers = nullptr;
     std::vector<std::thread> threads;
     std::vector<u64> masks;
-    HANDLE sem = nullptr;
-    int64_t spin_ticks = 0;
-    DWORD_PTR caller_old = 0;
-    DWORD caller_tid = 0;
+    nc::plat::Semaphore sem{0};
+    int64_t spin_ns = 0;
+    uint64_t caller_old = 0;
+    uint64_t caller_tid = 0;
 
     void run(Worker& w);
     void worker_main(int t);
@@ -556,11 +557,11 @@ void Pool::Impl::park(uint64_t last) {
         int32_t s = sleepers.v.load();
         while (s > 0) { if (sleepers.v.compare_exchange_weak(s, s - 1)) return; }
     }
-    WaitForSingleObject(sem, INFINITE);
+    sem.acquire();
 }
 
 void Pool::Impl::worker_main(int t) {
-    if (!masks.empty()) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)masks[(size_t)t]);
+    if (!masks.empty()) nc::plat::set_current_thread_affinity(masks[(size_t)t]);
     Worker& w = workers[t];
     uint64_t last = 0;
     for (;;) {
@@ -575,7 +576,7 @@ void Pool::Impl::worker_main(int t) {
             if ((++spins & 255) == 0) {
                 const int64_t now = qpc_now();
                 if (!t0) t0 = now;
-                if (now - t0 >= spin_ticks) { park(last); t0 = 0; }
+                if (now - t0 >= spin_ns) { park(last); t0 = 0; }
             }
         }
         last = g;
@@ -591,18 +592,16 @@ Pool::Pool(const Options& opt) : impl_(new Impl) {
     I.masks = opt.masks;
     I.nthreads = !opt.masks.empty() ? (int)opt.masks.size() : (opt.threads > 0 ? opt.threads : 1);
     if (I.nthreads > 64) I.nthreads = 64;
-    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    I.spin_ticks = (int64_t)((double)opt.spin_us * (double)f.QuadPart / 1e6);
-    I.sem = CreateSemaphoreW(nullptr, 0, 1 << 20, nullptr);
-    I.workers = (Worker*)_aligned_malloc(sizeof(Worker) * (size_t)I.nthreads, 64);
+    I.spin_ns = (int64_t)opt.spin_us * 1000LL;
+    I.workers = (Worker*)nc::plat::aligned_alloc(sizeof(Worker) * (size_t)I.nthreads, 64);
     std::memset((void*)I.workers, 0, sizeof(Worker) * (size_t)I.nthreads);
     for (int t = 0; t < I.nthreads; t++) {
-        I.workers[t].ts = _aligned_malloc(I.ak->scratch_bytes, 64);
+        I.workers[t].ts = nc::plat::aligned_alloc(I.ak->scratch_bytes, 64);
         if (!I.workers[t].ts) { fputs("cx::Pool: out of memory\n", stderr); abort(); }
         std::memset(I.workers[t].ts, 0, I.ak->scratch_bytes);
     }
     I.closed.v.store(1);
-    if (!I.masks.empty()) { I.caller_old = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)I.masks[0]); I.caller_tid = GetCurrentThreadId(); }
+    if (!I.masks.empty()) { I.caller_old = nc::plat::set_current_thread_affinity(I.masks[0]); I.caller_tid = nc::plat::current_thread_id(); }
     for (int t = 1; t < I.nthreads; t++) I.threads.emplace_back([this, t] { impl_->worker_main(t); });
 }
 
@@ -610,12 +609,11 @@ Pool::~Pool() {
     Impl& I = *impl_;
     I.quit.store(true);
     I.gen.v.fetch_add(1);
-    ReleaseSemaphore(I.sem, (LONG)I.nthreads, nullptr);
+    I.sem.release(I.nthreads);
     for (auto& t : I.threads) t.join();
-    if (I.caller_old && GetCurrentThreadId() == I.caller_tid) SetThreadAffinityMask(GetCurrentThread(), I.caller_old);
-    CloseHandle(I.sem);
-    for (int t = 0; t < I.nthreads; t++) { if (I.workers[t].lpart) _aligned_free(I.workers[t].lpart); _aligned_free(I.workers[t].ts); }
-    _aligned_free(I.workers);
+    if (I.caller_old && nc::plat::current_thread_id() == I.caller_tid) nc::plat::set_current_thread_affinity(I.caller_old);
+    for (int t = 0; t < I.nthreads; t++) { if (I.workers[t].lpart) nc::plat::aligned_free(I.workers[t].lpart); nc::plat::aligned_free(I.workers[t].ts); }
+    nc::plat::aligned_free(I.workers);
     delete impl_;
 }
 
@@ -633,8 +631,8 @@ void Pool::evaluate_each(const float* x, const u8* const* records, int n, float*
         I.pptr.assign(I.part_cap, nullptr);
         for (int t = 0; t < I.nthreads; t++) {
             Worker& w = I.workers[t];
-            if (w.lpart) _aligned_free(w.lpart);
-            w.lpart = (float*)_aligned_malloc(I.part_cap * NO * sizeof(float), 64);
+            if (w.lpart) nc::plat::aligned_free(w.lpart);
+            w.lpart = (float*)nc::plat::aligned_alloc(I.part_cap * NO * sizeof(float), 64);
             if (!w.lpart) { fputs("cx::Pool::evaluate_each: out of memory\n", stderr); abort(); }
             w.lcap = (int)I.part_cap;
         }
@@ -646,7 +644,7 @@ void Pool::evaluate_each(const float* x, const u8* const* records, int n, float*
     I.done.v.store(0, std::memory_order_relaxed);
     I.closed.v.store(0);
     I.gen.v.fetch_add(1);
-    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) ReleaseSemaphore(I.sem, s, nullptr); }
+    if (I.sleepers.v.load() > 0) { const int32_t s = I.sleepers.v.exchange(0); if (s > 0) I.sem.release(s); }
     I.run(I.workers[0]);
     I.closed.v.store(1);
     while (I.joined.v.load() != 0) _mm_pause();

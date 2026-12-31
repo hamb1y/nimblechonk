@@ -1,5 +1,5 @@
 #include "vram.h"
-#include <windows.h>
+#include "platform/cpu.h"
 #include <algorithm>
 #include <mutex>
 #include <stdio.h>
@@ -17,10 +17,7 @@ static double g_t = 0, g_tick = 0;       // its time; the last look of vram_low(
 static bool (*g_reader)(u64*, u64*) = nullptr;
 
 static double now_ms() {
-    static const double k = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1e3 / (double)f.QuadPart; }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return (double)c.QuadPart * k;
+    return plat::monotonic_ms();
 }
 
 static bool read_card(u64* total, u64* free) { return g_reader ? g_reader(total, free) : nvml::memory(total, free); }
@@ -49,7 +46,7 @@ static size_t phys_locked() {
 
 static void settle() {
     const double left = 20.0 - (now_ms() - device_alloc_ms());
-    if (left > 0) Sleep((DWORD)left + 1);
+    if (left > 0) plat::sleep_ms((uint32_t)left + 1);
 }
 
 std::string vram_phys_open(size_t floor, size_t reserve) {
