@@ -37,6 +37,10 @@ struct RunResult {
     std::string error_code;
     bool hit_eos = false;
     Tiers::Stats t0, t1, t2;
+    // bench supplies one uncached chunk. Chat can split at a system anchor.
+    IngestStats last_ingest;
+    int ingest_attempts = 0;
+    int ingested_tokens = 0;
 };
 
 struct Runtime {

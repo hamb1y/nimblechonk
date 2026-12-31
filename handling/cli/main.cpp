@@ -1,6 +1,8 @@
 // main.cpp — Clean NimbleChonk CLI: serve | run | bench | sweep | config
 #include <signal.h>
 #include "gpu/backend.h"
+#include "engine/session.h"
+#include <json.hpp>
 
 #include <atomic>
 #include <cerrno>
@@ -336,6 +338,44 @@ static int cmd_run(const CliArgs& a, const NimbleConfig& cfg, const std::string&
     return 0;
 }
 
+// Explicit opt-in only. The comparison tool hashes token IDs before saving results.
+static void print_bench_sample(const Runtime& rt, const RunResult& r, int pass, u64 model_id,
+                               const gpu::GraphStats& graphs,
+                               const std::vector<int>& prompt, const std::vector<int>& output) {
+    const auto& es = rt.eng->stats();
+    const auto& spec = es.spec;
+    const auto& io = r.last_ingest;
+    const auto& a = r.t1;
+    const auto& b = r.t2;
+    nlohmann::json sample = {
+        {"pass", pass}, {"model_id", std::to_string(model_id)}, {"commit", build_commit()}, {"dirty", build_dirty()},
+        {"gpu", gpu::device_name()}, {"target", gpu::compiler_target()}, {"cpu_kernel", cpu_kernel_name()},
+        {"graph_build_ms", graphs.build_ms}, {"graphs_built", graphs.built}, {"graph_launches", graphs.launched},
+        {"mtp_experts", rt.eo.mtp ? rt.eo.mtp_experts : 0},
+        {"cpu_threads", rt.phys_cores_used}, {"ram_limit_gib", rt.ram_limit_gib},
+        {"dense_fp8", rt.eo.dense_fp8}, {"gdp_nvfp4", rt.eo.gdp_nvfp4}, {"graphs", rt.eo.graphs},
+        {"head_fp8", rt.eo.head_fp8}, {"head_q6", rt.eo.head_q6}, {"mtp_bits", rt.eo.mtp_bits},
+        {"ram_slots", rt.tiers->n_ram_slots()}, {"vram_slots", rt.eng->slab_slots()},
+        {"kv_host", rt.eo.kv_host_kv}, {"max_ctx", rt.eo.max_ctx},
+        {"prompt_ids", prompt}, {"output_ids", output},
+        {"prompt", r.n_prompt}, {"generated", r.n_gen}, {"finish", r.finish_reason},
+        {"prefill_s", r.t_prefill}, {"decode_s", r.t_gen},
+        {"ingest_attempts", r.ingest_attempts}, {"ingested", r.ingested_tokens},
+        {"prepare_s", io.sec_prepare}, {"pass_s", io.sec_pass}, {"refill_s", io.sec_after},
+        {"read_wait_s", io.sec_wait_reads}, {"gpu_idle_reads_s", io.sec_gpu_idle_reads},
+        {"read_bytes", io.bytes_read}, {"reader_level", io.io_level}, {"segments", io.segments},
+        {"slots_before", io.slab_before}, {"slots_during", io.slab_during}, {"slots_after", io.slab_after},
+        {"decode_vram_hits", b.hits_vram - a.hits_vram}, {"decode_ram_hits", b.hits_ram - a.hits_ram},
+        {"decode_misses", b.misses - a.misses}, {"decode_inflight", b.pf_used_inflight - a.pf_used_inflight},
+        {"mtp_ready", rt.eng->mtp_ready() && rt.eng->pair_ready()}, {"draft_ready", rt.eng->draft_ready()},
+        {"mtp_seen", spec.seen}, {"mtp_right", spec.right}, {"mtp_kept", spec.n_kept()},
+        {"mtp_dropped", spec.n_dropped()}, {"mtp_paused", spec.paused},
+        {"mtp_kept_extra_loads", spec.by[1].loads1}, {"mtp_dropped_extra_loads", spec.by[2].loads1},
+        {"draft_steps", es.dh.steps}, {"draft_wrong", es.dh.wrong}, {"draft_replayed", es.dh.replayed}
+    };
+    std::cout << "NC_BENCH " << sample.dump() << std::endl;
+}
+
 static int cmd_bench(const CliArgs& a, const NimbleConfig& cfg, const std::string& exe_d, const std::string& root_d) {
     Runtime rt;
     rt.init(cfg, exe_d, root_d, &g_stop);
@@ -359,11 +399,24 @@ static int cmd_bench(const CliArgs& a, const NimbleConfig& cfg, const std::strin
     std::vector<ChatMessage> msgs = {{"user", prompt}};
     std::vector<int> ids = build_prompt(rt.tok, msgs, cfg.model.effort);
 
+    const bool report = a.flag("bench-json");
+    const u64 model_id = report ? session_identity(rt.ck) : 0;
     for (int r = 0; r < repeat && !g_stop.load(); ++r) {
         rt.eng->reset_stats();
         rt.tiers->reset_stats();
-        auto res = rt.run_completion(ids, sp, tokens, false, [](int) { return true; });
+        const auto previous = gpu::graph_stats();
+        std::vector<int> output;
+        auto res = rt.run_completion(ids, sp, tokens, false, [&](int id) {
+            if (report) output.push_back(id);
+            return true;
+        });
         if (!res.error.empty()) { fprintf(stderr, "%s\n", res.error.c_str()); return 1; }
+        auto gs = gpu::graph_stats();
+        gs.built -= previous.built;
+        gs.launched -= previous.launched;
+        gs.single -= previous.single;
+        gs.build_ms -= previous.build_ms;
+        if (report) print_bench_sample(rt, res, r + 1, model_id, gs, ids, output);
         double gen_tps = res.t_gen > 0 ? res.n_gen / res.t_gen : 0.0;
         double pre_tps = res.t_prefill > 0 ? res.n_prompt / res.t_prefill : 0.0;
         const auto& es = rt.eng->stats();
@@ -371,7 +424,6 @@ static int cmd_bench(const CliArgs& a, const NimbleConfig& cfg, const std::strin
         fprintf(stderr, "pass %d/%d: prompt %d tok in %.2fs (%.1f tok/s) | gen %d tok in %.2fs = %.2f tok/s | %s\n",
                 r + 1, repeat, res.n_prompt, res.t_prefill, pre_tps, res.n_gen, res.t_gen, gen_tps,
                 Runtime::tier_summary(res.t1, res.t2, res.n_gen).c_str());
-        const auto gs = gpu::graph_stats();
         fprintf(stderr, "  [prof ms] queue=%.1f syncA=%.1f route=%.1f la=%.1f finish=%.1f logits=%.1f end=%.1f | bell gates=%llu given_up=%llu spin=%.1fms | cpu_eval=%.1fms launches=%llu | graphs built=%llu launched=%llu single=%llu build=%.1fms\n",
                 es.sec[PH_QUEUE] * 1e3, es.sec[PH_SYNC_A] * 1e3, es.sec[PH_ROUTE] * 1e3, es.sec[PH_LOOKAHEAD] * 1e3,
                 es.sec[PH_FINISH] * 1e3, es.sec[PH_LOGITS] * 1e3, es.sec[PH_END] * 1e3,
@@ -465,7 +517,8 @@ static void print_usage(FILE* out) {
             "Usage:\n"
             "  nimblechonk serve        [--config FILE] [--ckpt DIR] [--host 127.0.0.1] [--port 4001]\n"
             "  nimblechonk run          [--config FILE] [--ckpt DIR] [--prompt TEXT] [--image PATH] [--effort none|low|high|max] [--show-thinking]\n"
-            "  nimblechonk bench        [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R]\n"
+            "  nimblechonk bench        [--config FILE] [--ckpt DIR] [--tokens N] [--repeat R] [--bench-json]\n"
+            "                            --bench-json prints pass metrics and raw token IDs to stdout\n"
             "  nimblechonk sweep        [--config FILE] [--ckpt DIR] [--tokens N]\n"
             "  nimblechonk topics-build [--traces FILE] [--base FILE] [--out FILE] [--clusters 64]\n"
             "  nimblechonk update       [--check] [--yes]\n"

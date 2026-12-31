@@ -687,7 +687,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 return false;
             };
             const f32* const* ov_chunk = embed_override ? (embed_override + common + begin_idx) : nullptr;
-            IngestStats is;
+            auto& is = res.last_ingest;
+            ++res.ingest_attempts;
             int got = eng->ingest(feed.data() + begin_idx, n_chunk, io_run, &is, ov_chunk);
             if (io_run.cancel()) {
                 radix.clear(eng.get());
@@ -711,6 +712,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 io_low.host_keep_ram_gb = limits.retry;
                 io_low.segment = std::min(n_chunk, 8192);
                 is = IngestStats{};
+                ++res.ingest_attempts;
                 got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is, ov_chunk);
                 if (io_low.cancel()) {
                     radix.clear(eng.get());
@@ -726,6 +728,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 }
             }
             if (got == n_chunk) {
+                res.ingested_tokens += got;
                 emit_prog(n_chunk, n_chunk);
                 radix.kv_ids.insert(radix.kv_ids.end(),
                                     feed.begin() + (ptrdiff_t)begin_idx,
