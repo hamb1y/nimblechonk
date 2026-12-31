@@ -527,7 +527,6 @@ static void print_usage(FILE* out) {
             "  nimblechonk config       [--config FILE] [overrides...]\n"
             "Common overrides:\n"
             "  --offline  --auto-update on|off  --no-auto-update  --extended-telemetry on|off\n"
-            "  bench/sweep use a pageable expert arena (auto up to 8 GiB), leaving desktop headroom\n"
             "  --ram-gb G (auto)  --ram-reserve-hard-gib G (3.0)  --ram-reserve-soft-gib G (4.0)\n"
             "  --vram-gb G (0=auto)  --vram-reserve-hard-mb M (300)  --vram-reserve-soft-mb M (512)\n"
             "  --cpu-hard-cap-pct P (90)  --cpu-soft-cap-pct P (80)  --rt-io-thread on|off\n"
@@ -560,16 +559,6 @@ int main(int argc, char** argv) {
     std::string root_d = parent_dir(exe_d);
     NimbleConfig cfg;
     std::string cfg_src = load_effective_config(a, root_d, cfg);
-
-    if (a.cmd == "bench" || a.cmd == "sweep") {
-        const double available = plat::mem_available_gib();
-        if (!apply_bench_limits(cfg, available)) {
-            fprintf(stderr, "benchmark skipped: insufficient available RAM (%.2f GiB) for desktop headroom\n", available);
-            return 1;
-        }
-        fprintf(stderr, "benchmark: %.2f GiB available, %.2f GiB expert cap, %.0f MiB VRAM floor, pageable arena\n",
-                available, cfg.memory.ram_limit_gib, cfg.memory.vram_reserve_hard_mb);
-    }
 
     if (a.cmd == "config") {
         fputs(dump_yaml_config(cfg, cfg_src.empty() ? "built-in defaults" : cfg_src).c_str(), stdout);

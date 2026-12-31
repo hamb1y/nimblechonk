@@ -149,7 +149,6 @@ bool load_yaml_config(const std::string& path, NimbleConfig& cfg, std::string* e
 std::string find_default_config(const std::string& root_dir);
 
 // Apply CLI --key=val / --key val overrides on top of cfg.
-bool apply_bench_limits(NimbleConfig& cfg, double available_gib);
 void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::string>& kv);
 
 // Serialize effective NimbleConfig to clean documented YAML.

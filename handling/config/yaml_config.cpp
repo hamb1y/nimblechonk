@@ -528,22 +528,6 @@ std::string find_default_config(const std::string& root_dir) {
     return "";
 }
 
-// Expert RAM is only one part of RSS. Leave space for the OS, driver, staging,
-// tokenizer and other applications even when the user's serving config fills RAM.
-bool apply_bench_limits(NimbleConfig& cfg, double available_gib) {
-    if (!std::isfinite(available_gib) || available_gib <= 0) return false;
-    auto& m = cfg.memory;
-    m.ram_reserve_hard_gib = std::max(6.0, m.ram_reserve_hard_gib);
-    m.ram_reserve_soft_gib = std::max({8.0, m.ram_reserve_hard_gib, m.ram_reserve_soft_gib});
-    const double cap = std::min(available_gib * 0.5, available_gib - m.ram_reserve_soft_gib - 2.0);
-    if (cap < 1.0) return false;
-    m.ram_limit_gib = std::min(cap, m.ram_limit_gib > 0 ? m.ram_limit_gib : 8.0);
-    m.lock_memory = false;
-    m.vram_reserve_hard_mb = std::max(2048.0, m.vram_reserve_hard_mb);
-    m.vram_reserve_soft_mb = std::max(m.vram_reserve_hard_mb, m.vram_reserve_soft_mb);
-    return true;
-}
-
 void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::string>& kv) {
     auto has = [&](const char* k) { return kv.find(k) != kv.end(); };
     auto str = [&](const char* k) { return kv.find(k)->second; };

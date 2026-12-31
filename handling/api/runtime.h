@@ -91,6 +91,7 @@ struct Runtime {
     void init(const NimbleConfig& cfg, const std::string& exe_dir, const std::string& root_dir,
               std::atomic<bool>* stop_flag_in = nullptr);
     void enforce_resource_guardrails();
+    void balance_ram();
     bool maybe_compact_kv_window();
     void save_usage();
     void update_telemetry(Telemetry& tele);

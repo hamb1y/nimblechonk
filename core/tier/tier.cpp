@@ -1014,6 +1014,18 @@ struct Tiers::Impl {
 
     // ------------------------------------------------------------------------------------------ memory
     void pin_memory() {
+        if (opt.elastic_ram) {
+            // Demand-fault the arena as experts arrive. Never prefault a second time or
+            // discard capacity on machines with a low RLIMIT_MEMLOCK.
+            if (opt.lock_memory) {
+                const size_t prefix = slot_end(step_k - 1);
+                const bool staging = plat::vm_lock(stage_mem, stage_total);
+                const bool pinned = staging && plat::vm_lock(arena, prefix);
+                if (opt.verbose) fprintf(stderr, "tiers: pinned %.1f MiB staging, %.1f MiB expert prefix, remaining slots pageable\n",
+                    staging ? stage_total / 1048576.0 : 0, pinned ? prefix / 1048576.0 : 0);
+            }
+            return;
+        }
         const size_t need = arena_bytes + stage_total;
         if (opt.lock_memory && need) {
             const plat::WorkingSetState ws = plat::query_working_set();
@@ -3286,6 +3298,38 @@ void Tiers::ram_canonical(int g, u8* dst) const {
     }
     die("Tiers::ram_canonical: expert %d is not a complete RAM resident", g);
 }
+int Tiers::adjust_ram(i64 delta_bytes) {
+    Impl& I = *im;
+    if (!I.opt.elastic_ram || !I.loaded || I.pending || I.pair_undo || I.lent_from >= 0 || !delta_bytes) return 0;
+    const int old = I.n_ram;
+    if (delta_bytes > 0) {
+        const size_t budget = I.arena_bytes + (size_t)delta_bytes;
+        while (I.n_ram < (int)I.ram_owner.size() && I.slot_end(I.n_ram) <= budget)
+            I.ram_free.push_back(I.n_ram++);
+    } else {
+        // Use the same ownership and prefetch invalidation as a prefill loan.
+        promote_drain();
+        prefetch_wait();
+        if (!quiescent()) return 0;
+        const int floor = std::max(I.step_k + 2, (old + 1) / 2);
+        if (old <= floor) return 0;
+        const size_t bytes = std::min((size_t)-delta_bytes, I.arena_bytes - I.slot_end(floor - 1));
+        if (!borrow_ram(bytes)) return 0;
+        const size_t keep = I.slot_end(I.lent_from - 1);
+        const size_t page = (keep + 4095) & ~(size_t)4095;
+        if (!plat::vm_decommit(I.arena + page, I.arena_bytes - page)) {
+            return_ram();
+            return 0;
+        }
+        I.n_ram = I.lent_from;
+        I.lent_from = -1;
+        I.st.evictions += I.lent_g.size();
+        I.lent_g.clear();
+    }
+    I.arena_bytes = I.slot_end(I.n_ram - 1);
+    return I.n_ram - old;
+}
+
 u8* Tiers::borrow_ram(size_t bytes) {
     Impl& I = *im;
     if (I.lent_from >= 0) die("Tiers::borrow_ram: a loan is outstanding");

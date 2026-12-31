@@ -323,7 +323,7 @@ void mount_telemetry_routes(httplib::Server& svr,
                     std::lock_guard<std::mutex> lk(tele.mu);
                     active = (tele.state != "ready");
                 }
-                const int sleep_ms = active ? 250 : 1000;
+                const int sleep_ms = active ? 100 : 1000;
                 for (int slept = 0; slept < sleep_ms && !stop_flag.load(); slept += 50) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     if (!sink.is_writable()) return false;
@@ -774,6 +774,7 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 tele.queued_count.store((int)eng_q.size());
             }
         }
+        if (!job) rt.balance_ram();
         if (job) {
             try {
                 job->fn(*job);

@@ -342,14 +342,6 @@ int main(int argc, char** argv) {
     check(parse_yaml_config("tiering:\n  expfile: auto\ndflash2:\n  enabled: false\n  verify_k: 4\n", old, &err),
           "old installer defaults still load");
     check(!parse_yaml_config("dflash2:\n  enabled: true\n", old, &err), "active legacy drafter needs explicit migration");
-    NimbleConfig bench;
-    check(!apply_bench_limits(bench, 0) && !apply_bench_limits(bench, 10), "bench refuses unknown or low available RAM");
-    check(apply_bench_limits(bench, 27) && bench.memory.ram_limit_gib == 8 && !bench.memory.lock_memory &&
-          bench.memory.vram_reserve_hard_mb >= 2048, "bench leaves desktop headroom");
-    bench.memory.ram_limit_gib = 24;
-    check(apply_bench_limits(bench, 16) && bench.memory.ram_limit_gib == 6, "bench caps oversized serving config");
-    bench.memory.ram_limit_gib = 2;
-    check(apply_bench_limits(bench, 16) && bench.memory.ram_limit_gib == 2, "bench honors smaller explicit limits");
     test_interrupted_chat();
     test_yaml_config();
     test_handling_and_radix_helpers();

@@ -69,7 +69,8 @@ def guarded_command(cmd):
     pressure = Path("/proc/pressure/memory").read_text().splitlines()
     if available < 16 or any(float(line.split()[1].split("=")[1]) >= 1 for line in pressure):
         raise SystemExit("Not enough memory headroom or recent memory stalls. Stopping before load.")
-    limit = min(16, available - 8)
+    # Runtime subtracts the same reserve from host and cgroup availability.
+    limit = available
     return ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={limit}G",
             "-p", "MemorySwapMax=0", "--", *cmd]
 

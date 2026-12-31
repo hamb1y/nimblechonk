@@ -17,6 +17,23 @@ namespace nc::plat {
 namespace {
 std::mutex g_vm_mu;
 std::unordered_map<void*, size_t> g_vm_sizes;
+
+// /proc/meminfo is host-wide even inside a systemd scope. Include the
+// process's cgroup v2 ceiling when sizing experts and the prefill reader.
+uint64_t usable_bytes(uint64_t host) {
+    static const std::string dir = [] {
+        std::ifstream groups("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(groups, line))
+            if (line.starts_with("0::/")) return "/sys/fs/cgroup" + line.substr(3) + "/";
+        return std::string{};
+    }();
+    uint64_t limit, used;
+    if (!dir.empty() && std::ifstream(dir + "memory.max") >> limit &&
+        std::ifstream(dir + "memory.current") >> used)
+        return std::min(host, limit > used ? limit - used : uint64_t{0});
+    return host;
+}
 } // namespace
 
 void* vm_alloc(size_t bytes, uint32_t* sys_err) {
@@ -107,7 +124,7 @@ bool query_system_memory(SystemMemory* out) {
         else if (k == "SwapFree:") swap_free = v;
     }
     out->total_phys = total_kb * 1024ull;
-    out->avail_phys = avail_kb * 1024ull;
+    out->avail_phys = usable_bytes(avail_kb * 1024ull);
     out->total_commit = (total_kb + swap_tot) * 1024ull;
     out->avail_commit = (avail_kb + swap_free) * 1024ull;
     out->load_pct = total_kb ? static_cast<uint32_t>(100ull * (total_kb - avail_kb) / total_kb) : 0u;
@@ -126,7 +143,7 @@ double mem_available_gib() {
             break;
         }
     }
-    return static_cast<double>(avail_kb) / (1024.0 * 1024.0);
+    return static_cast<double>(usable_bytes(avail_kb * 1024ull)) / 1073741824.0;
 }
 
 bool query_process_memory(ProcessMemory* out) {

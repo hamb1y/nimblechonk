@@ -228,6 +228,9 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     to.usage_path = resolve_path(root_dir, cfg.tiering.usage_path);
     to.n_moe = 0;
     to.lock_memory = cfg.memory.lock_memory;
+#ifdef __linux__
+    to.elastic_ram = true; // MADV_DONTNEED leaves the range mapped for demand refill.
+#endif
     to.half_life_tokens = cfg.tiering.half_life_tokens;
     to.warm = cfg.tiering.warm;
     to.promote_stream = true;
@@ -327,7 +330,22 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     }
 }
 
+void Runtime::balance_ram() {
+    if (!to.elastic_ram || !tiers) return;
+    const double avail = plat::mem_available_gib();
+    if (avail <= 0) return;
+    // Leave a gap between releasing and growing. Regrow on demand rather
+    // than blocking the next token on a bulk read of every evicted expert.
+    double delta = 0;
+    if (avail < ram_reserve_hard_gib) delta = avail - ram_reserve_soft_gib;
+    else if (avail > ram_reserve_soft_gib + 0.5) delta = 0.25;
+    const int changed = tiers->adjust_ram((i64)(delta * 1073741824.0));
+    if (changed && eo.verbose)
+        server_log("RAM: %.2f GiB available, %+d expert slots, %d active", avail, changed, tiers->n_ram_slots());
+}
+
 void Runtime::enforce_resource_guardrails() {
+    balance_ram();
     // 1. RAM Hard + Soft Guardrails (checked via /proc/meminfo MemAvailable on engine thread)
     const double avail_gib = plat::mem_available_gib();
     if (avail_gib > 0.0) {
@@ -647,11 +665,6 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tp;
 
     size_t first = 0;
-    // Engine::ingest grades the reader and segment size against available RAM.
-    const double mem_avail_gib = plat::mem_available_gib();
-    const double ingest_min_avail_gib = ram_reserve_hard_gib;
-    const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
-
     auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
         if (end_idx <= begin_idx) return true;
         int n_chunk = (int)(end_idx - begin_idx);
@@ -671,6 +684,9 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             }
             if (on_prefill_progress) on_prefill_progress(done_total, grand_total);
         };
+        balance_ram();
+        const double mem_avail_gib = plat::mem_available_gib();
+        const bool allow_ingest = mem_avail_gib >= ram_reserve_hard_gib;
         if (n_chunk >= ingest_min && allow_ingest) {
             IngestOptions io_run = io;
             // Engine::ingest reports (blocks_done, blocks_total); map to fractional tokens in this chunk!
@@ -738,9 +754,10 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                        got, n_chunk, is.note.empty() ? "unknown reason" : is.note.c_str());
         } else if (n_chunk >= ingest_min && !allow_ingest) {
             server_log("guardrail [RAM OOM]: MemAvailable=%.2f GiB < %.2f GiB critical floor — skipping layer-major ingest, using low-RAM token prefill",
-                       mem_avail_gib, ingest_min_avail_gib);
+                       mem_avail_gib, ram_reserve_hard_gib);
         }
         for (size_t i = begin_idx; i < end_idx; ++i) {
+            if (i != begin_idx && (i - begin_idx) % 16 == 0) balance_ram();
             emit_prog((int)(i - begin_idx), n_chunk);
             if ((stop_flag && stop_flag->load()) || (is_cancelled && is_cancelled())) {
                 return false;
@@ -758,7 +775,10 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     // so new chats/subagents sharing the same system prompt + tool schema immediately hit radix-rewind!
     if (save_ckpt && sys_anchor > common && sys_anchor < ids.size()) {
         const size_t anchor_feed = sys_anchor - common;
-        if (anchor_feed <= n_pass) {
+        // A reusable checkpoint must not turn a batched prompt into two
+        // token-at-a-time passes. Keep the end-of-prompt rewind in either case.
+        if (anchor_feed <= n_pass && (n_pass < (size_t)ingest_min ||
+            anchor_feed >= (size_t)ingest_min || n_pass - anchor_feed >= (size_t)ingest_min)) {
             if (!prefill_chunk(0, anchor_feed)) {
                 res.t_prefill = tp.sec();
                 res.t1 = res.t2 = tiers->stats();
@@ -847,6 +867,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     }
 
     Timer tg;
+    double tele_last_s = 0.0, tele_ema_tps = 0.0;
+    int tele_last_tok = 0;
     auto stopped = [&]() { return stop_flag && stop_flag->load(); };
 
     std::unique_ptr<DraftGen> dg;
@@ -859,10 +881,23 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     }
 
     for (int step = 0; step < max_new; ++step) {
+        if (step % 16 == 0) balance_ram();
         res.n_gen++;
         if (tele && (res.n_gen == 1 || res.n_gen == 4 || (res.n_gen & 15) == 0)) {
             double dt = tg.sec();
-            double ltps = (res.n_gen >= 2 && dt >= 0.02) ? (double)res.n_gen / dt : 0.0;
+            // Instantaneous rate over the last telemetry interval (EMA-smoothed),
+            // not the cumulative average since generation started: the panel
+            // should visibly track speed changes during a long generation.
+            double ltps = 0.0;
+            if (tele_last_tok > 0 && dt > tele_last_s) {
+                double inst = (double)(res.n_gen - tele_last_tok) / (dt - tele_last_s);
+                tele_ema_tps = tele_ema_tps > 0.0 ? 0.65 * tele_ema_tps + 0.35 * inst : inst;
+                ltps = tele_ema_tps;
+            } else if (res.n_gen >= 2 && dt >= 0.02) {
+                ltps = (double)res.n_gen / dt;
+            }
+            tele_last_s = dt;
+            tele_last_tok = res.n_gen;
             const auto st = tiers->stats();
             std::lock_guard<std::mutex> lk(tele->mu);
             tele->live_gen_tokens = res.n_gen;

@@ -35,7 +35,7 @@ class CompareDraft(unittest.TestCase):
                     guarded_command(["bench"])
         with patch.object(Path, "read_text", side_effect=["MemAvailable: 28311552 kB", "some avg10=0.00"]):
             command = guarded_command(["bench"])
-            self.assertIn("MemoryMax=16G", command)
+            self.assertIn("MemoryMax=27G", command)
             self.assertIn("MemorySwapMax=0", command)
 
     def test_parity(self):

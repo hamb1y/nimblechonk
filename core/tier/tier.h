@@ -402,6 +402,7 @@ struct TierOptions {
     // records) until it is granted, and when not even the staging buffers can be locked the manager stops with a message
     // (it no longer falls through to the pageable fallback there). t_tier D3 / D4.
     bool lock_fallback_shrink = true;
+    bool elastic_ram = false; // Linux runtime: pin staging and a small prefix, reclaim the rest.
     size_t debug_commit_limit = 0;   // tests only: Windows "refuses" an arena of more than this many bytes (0 = off)
     size_t debug_lock_limit = 0;     // tests only: VirtualLock "fails" beyond this many arena bytes (0 = off)
     size_t debug_ws_limit = 0;       // tests only: the working-set quota is "refused" for more than this many arena bytes (0 = off)
@@ -654,6 +655,8 @@ class Tiers {
     //   Quiescent only; one loan at a time; return_ram() before the next step. refill_ram(): reads the experts
     //   that were there back (those now in VRAM: the hottest SSD experts instead) into free slots, at most as many as the
     //   loan took (load_initial's sources); returns their number.
+    // Between steps only. Negative deltas release pages, positive deltas reopen slots for demand reads.
+    int adjust_ram(i64 delta_bytes);
     u8*  borrow_ram(size_t bytes);
     void return_ram();
     int  refill_ram();
