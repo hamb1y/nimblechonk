@@ -43,3 +43,17 @@ Check parity first, including [issue 6](https://github.com/hamb1y/nimblechonk/is
 2. Use a YAML library such as yaml-cpp for syntax in `handling/config/yaml_config.cpp`. Keep typed validation, CLI precedence and legacy aliases local. Test quoting, environment expansion, duplicate keys, nulls and rejection of unsupported features before switching.
 3. Centralize CLI option definitions and help with CLI11. The current parser accepts unknown flags and the config layer only applies known ones. A mistyped benchmark flag can silently use a default.
 4. HTTP and JSON handling already use cpp-httplib and nlohmann/json. Remove duplicate request parsing through the model loader where feasible. The separate model parser preserves ordering and rejects duplicate keys. Check those semantics and tokenizer startup cost before replacing it. Keep model-specific scheduling, KV rewind and expert routing in the engine.
+
+## Placement parity regression
+
+On an RTX 5070 Ti, the original W1 GPU fast path used a floating scale of block maximum divided by 127. The CPU fast path uses the most significant signed digit of the canonical 24-bit conversion. A change in routing placement could therefore change activations. On commit cee377e a synthetic expert returned -0.651103139 for the first output where the CPU reference returned -0.646080136. The previous HIP fixture had forced block maxima to 127/128 and masked this difference.
+
+The GPU now uses the canonical exponent, rounding and signed-byte carries for single, paired and batch expert evaluation. Exact mode uses the full three digits, including a fallback to the single-row kernel for batches. This fixes a numerical inconsistency and can change outputs relative to prior GPU builds. Existing model files are unchanged.
+
+Run the hardware checks with an idle GPU. Both modes compare 12,288 output values bit for bit against the scalar reference, across row and column storage and shared expert slots.
+
+```sh
+nvidia-smi
+build/t_gpu_experts
+NC_EXACT_W1=1 build/t_gpu_experts
+```

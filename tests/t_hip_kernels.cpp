@@ -7,9 +7,8 @@
 #include <random>
 #include <vector>
 
-#include "kernels/cpu/canon.h"
+#include "gpu_expert_check.h"
 #include "gpu/kernels/attn.h"
-#include "gpu/kernels/expert.h"
 #include "gpu/kernels/gemm.h"
 
 using namespace nc;
@@ -135,46 +134,6 @@ static void dense(MatKind kind) {
     gpu::mat_release(W);
 }
 
-static void experts() {
-    constexpr int L = 768, F = 4096, N = 2;
-    constexpr float clamp = 16;
-    std::mt19937 rng(73);
-    std::uniform_real_distribution<float> sample(-0.95f, 0.95f);
-    Floats x(L), want(N * L);
-    // Default W1 rounds to int8 using max(|x|)/127. Fix each live block's maximum so its
-    // step is exactly 1/128, representable without further rounding by the scalar evaluator.
-    for (int b = 1; b < L / 32; ++b) {
-        x[b * 32] = (b & 1 ? -127 : 127) / 128.0f;
-        for (int i = 1; i < 32; ++i) x[b * 32 + i] = sample(rng);
-    }
-    const auto X = gpu::upload_new(x);
-    const char* exact = std::getenv("NC_EXACT_W1");
-    if (!exact || exact[0] != '1')
-        for (float& v : x) v = std::nearbyint(v * 128) / 128;
-
-    auto* slab = gpu::slab_create_dims(L, F, 8, N);
-    const int slots[N] = {0, 1}, rows[N] = {1, 0};
-    std::vector<u8> rec(gpu::expert_record_bytes(L, F));
-    for (int e = 0; e < N; ++e) {
-        u8* p = rec.data();
-        for (int matrix = 0; matrix < 2; ++matrix) {
-            for (int i = 0; i < L * F / 2; ++i) *p++ = (u8)rng();
-            for (int i = 0; i < L * F / 32; ++i) *p++ = 118 + rng() % 5;
-        }
-        gpu::slab_upload(slab, slots[e], rec.data());
-        canon::eval_canonical(rec.data(), L, F, clamp, x.data(), want.data() + rows[e] * L);
-    }
-    for (bool cols : {false, true}) {
-        gpu::slab_set_cols(slab, cols);
-        const auto Y = output(want.size());
-        gpu::experts_run_y(slab, X, Y, N, slots, rows, clamp);
-        check(cols ? "MXFP4 expert (W2 columns)" : "MXFP4 expert (W2 rows)", Y, want);
-        gpu::release(Y);
-    }
-    gpu::slab_free(slab);
-    gpu::release(X);
-}
-
 static void attention() {
     constexpr gpu::AttDims d{3072, 16, 256, 4, 128, 2048, 1e-5f};
     constexpr int prefix = 35, B = 4, n = prefix + B, hd = d.head_dim;
@@ -222,7 +181,7 @@ int main() {
     std::printf("device: %s\n", gpu::device_name());
     dense(MatKind::BF16);
     dense(MatKind::FP8);
-    experts();
+    check_gpu_experts();
     attention();
     return 0;
 }

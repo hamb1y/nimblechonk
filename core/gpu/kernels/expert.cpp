@@ -301,6 +301,22 @@ __device__ __forceinline__ float pow2f(int e) {
 __device__ __forceinline__ float scale2(float x, int k) {
     return k <= 127 ? __fmul_rn(x, pow2f(k)) : __fmul_rn(__fmul_rn(x, pow2f(k - 127)), pow2f(127));
 }
+// Match canon::quant_block and the CPU fast W1 dot product. Applying
+// the two signed-byte carries is essential at half-step boundaries.
+__device__ __forceinline__ float top_digit(const float* x, float mx, int* d) {
+    int k = 0;
+    if (mx > 0.0f && mx <= 3.4028234663852886e38f) {
+        k = 22 - ilogbf(mx);
+        if (scale2(mx, k) > (float)QMAX) --k;
+    }
+    for (int i = 0; i < 32; ++i) {
+        float v = rintf(scale2(x[i], k));
+        if (!(v > -(float)QMAX)) v = -(float)QMAX;
+        if (v > (float)QMAX) v = (float)QMAX;
+        d[i] = ((int)v + 128 + 128 * 256) >> 16;
+    }
+    return __fmul_rn(pow2f(-k - 1), 65536.0f);
+}
 __device__ __forceinline__ float act_c(float z, float tc, float clamp) {
     const float zz = z > 0.0f ? z : 0.0f;
     float a = __fmul_rn(zz, tc);
@@ -362,15 +378,8 @@ static const char* EXPERTY_KSRC = NC_EXPERTY_HELPERS R"KS(extern "C" __global__ 
         float xr[32];
         float m = 0.0f;
         for (int i = 0; i < 32; ++i) { const float v = r[32 * lane + i]; xr[i] = v; const float a = fabsf(v); if (a > m) m = a; }
-        float inv_s = 0.0f;
-        if (m > 0.0f && m <= 3.4028234663852886e38f) { inv_s = 127.0f / m; hs = (m / 127.0f) * 0.5f; }
         int d[32];
-        for (int i = 0; i < 32; ++i) {
-            float v = rintf(xr[i] * inv_s);
-            if (!(v > -127.0f)) v = -127.0f;
-            if (v > 127.0f) v = 127.0f;
-            d[i] = (int)v;
-        }
+        hs = top_digit(xr, m, d);
         for (int q = 0; q < 4; ++q) {
             dE[q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
             dO[q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
@@ -570,15 +579,8 @@ extern "C" __global__ void __launch_bounds__(32) ey_g1(PLARGG, const float* __re
         float xr[32];
         float mx = 0.0f;
         for (int i = 0; i < 32; ++i) { const float v = rm[32 * lane + i]; xr[i] = v; const float a = fabsf(v); if (a > mx) mx = a; }
-        float inv_s = 0.0f;
-        if (mx > 0.0f && mx <= 3.4028234663852886e38f) { inv_s = 127.0f / mx; hs[m] = (mx / 127.0f) * 0.5f; }
         int d[32];
-        for (int i = 0; i < 32; ++i) {
-            float v = rintf(xr[i] * inv_s);
-            if (!(v > -127.0f)) v = -127.0f;
-            if (v > 127.0f) v = 127.0f;
-            d[i] = (int)v;
-        }
+        hs[m] = top_digit(xr, mx, d);
         for (int q = 0; q < 4; ++q) {
             dE[m][q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
             dO[m][q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
@@ -754,7 +756,7 @@ extern "C" __global__ void __launch_bounds__(NW2 * 32) ey_g2(PairListG pl, const
 #endif
 )KS";
 
-// Multi-row (B = 1..8) deduplicated W1 kernel with L2::evict_first + fast 1-digit Q8_0 dp4a:
+// Multi-row (B = 1..8) deduplicated W1 kernel with L2::evict_first + top-digit dp4a:
 // reads each unique VRAM expert's W1 ONCE across all active batch rows hitting that slot.
 static const char* EXPERTYB_KSRC = R"KS(
 #define MAXB_G 8
@@ -781,7 +783,7 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
     }
     if (n_act == 0) return;
 
-    // Quantize ONLY active inputs for this expert to 1-digit Q8_0 in __shared__ (eliminates 256 B/thr local-memory spill!)
+    // Quantize ONLY active inputs for this expert to the top digit in __shared__ (eliminates 256 B/thr local-memory spill!)
     __shared__ int s_dE[MAXB_G][32][4];
     __shared__ int s_dO[MAXB_G][32][4];
     __shared__ float s_hs[MAXB_G][32];
@@ -794,18 +796,8 @@ extern "C" __global__ void __launch_bounds__(32) ey_b1(BatchListG pl, const floa
         float xr[32];
         float mx = 0.0f;
         for (int i = 0; i < 32; ++i) { const float v = rm[i]; xr[i] = v; const float a = fabsf(v); if (a > mx) mx = a; }
-        float inv_s = 0.0f;
-        if (mx > 0.0f && mx <= 3.4028234663852886e38f) {
-            inv_s = 127.0f / mx;
-            s_hs[ai][lane] = (mx / 127.0f) * 0.5f; // *0.5 because w2bytes stores 2*w
-        }
         int d[32];
-        for (int i = 0; i < 32; ++i) {
-            float v = rintf(xr[i] * inv_s);
-            if (!(v > -127.0f)) v = -127.0f;
-            if (v > 127.0f) v = 127.0f;
-            d[i] = (int)v;
-        }
+        s_hs[ai][lane] = top_digit(xr, mx, d);
         for (int q = 0; q < 4; ++q) {
             s_dE[ai][lane][q] = (int)((u32)(d[8 * q] & 255) | ((u32)(d[8 * q + 2] & 255) << 8) | ((u32)(d[8 * q + 4] & 255) << 16) | ((u32)(d[8 * q + 6] & 255) << 24));
             s_dO[ai][lane][q] = (int)((u32)(d[8 * q + 1] & 255) | ((u32)(d[8 * q + 3] & 255) << 8) | ((u32)(d[8 * q + 5] & 255) << 16) | ((u32)(d[8 * q + 7] & 255) << 24));
@@ -1754,8 +1746,12 @@ void experts_run_y_batch(ExpertSlab* s, dptr r, int r_stride, dptr Y, int B, int
                          const int* slots, const int* inputs, const int* rows, f32 clamp) {
     if (n <= 0) return;
     if (B <= 1) { experts_run_y(s, r, Y, n, slots, rows, clamp); return; }
-    if (B > 8 || !s->cols) {
-        // Fallback for non-column slab or B > 8
+    static const bool exact = [] {
+        const char* value = std::getenv("NC_EXACT_W1");
+        return value && value[0] == '1';
+    }();
+    if (B > 8 || !s->cols || exact) {
+        // The batched kernel implements only top-digit arithmetic.
         for (int b = 0; b < B; ++b) {
             std::vector<int> sl, rw;
             for (int p = 0; p < n; ++p) if (inputs[p] == b) { sl.push_back(slots[p]); rw.push_back(rows[p]); }

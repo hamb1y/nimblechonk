@@ -6,6 +6,8 @@ All notable changes to NimbleChonk are documented here.
 
 ### Hardware preview
 
+- Aligned GPU expert input rounding with the CPU top-digit path. Earlier builds could produce different greedy tokens as experts moved between RAM and VRAM. See [placement parity](docs/PERFORMANCE_VARIANCE.md) for the hardware check.
+
 - CUDA now selects a PTX target supported by the loaded NVRTC compiler and the device. Architecture-specific targets require an exact hardware match. Run `python tools/check_nvrtc.py --library /path/to/libnvrtc.so` to compile two representative kernels without a GPU.
 - [Linux HIP](docs/hip.md) supports building for wave32 gfx1030, gfx11 and gfx12. This adapts [Kris1225-hash’s RDNA 2 work in #8](https://github.com/hamb1y/nimblechonk/pull/8). The additional AMD families need hardware validation.
 - [Windows x64](docs/WINDOWS.md) uses native IOCP, CUDA DLL discovery, vcpkg and per-file CPU flags. The WDDM VRAM fallback and CPU utilization accounting draw on [bexem’s Windows work in #5](https://github.com/hamb1y/nimblechonk/pull/5). Windows builds and GPU inference are experimental.
