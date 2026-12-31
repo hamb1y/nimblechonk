@@ -1,34 +1,82 @@
 // reporter.cpp — Implementation of NimbleChonk daily UTC stats & opt-in extended telemetry.
 #include "telemetry/reporter.h"
 
-#include <sys/stat.h>
-#include <sys/wait.h>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <unistd.h>
-
+#endif
+#include <filesystem>
+#include <json.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <sstream>
 
-#include "api/http_proto.h"
-#include "api/telemetry.h"
 #include "common/version.h"
-#include "load/json.h"
+#include "platform/fs.h"
+#include "subprocess.h"
 
 namespace nc {
 
 namespace {
 
-void ensure_parent_dirs(const std::string& file_path) {
-    size_t pos = 0;
-    while ((pos = file_path.find('/', pos + 1)) != std::string::npos) {
-        std::string dir = file_path.substr(0, pos);
-        if (!dir.empty()) mkdir(dir.c_str(), 0755);
+using Json = nlohmann::json;
+
+std::string serialize(const Json& value) {
+    return value.dump(-1, ' ', false, Json::error_handler_t::replace);
+}
+
+double rounded(double v) {
+    const double scaled = v * 100.0;
+    return std::isfinite(scaled) ? std::round(scaled) / 100.0 : 0.0;
+}
+
+bool offline_env() {
+    std::string value = plat::get_env("NIMBLECHONK_OFFLINE");
+    for (auto& c : value) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    return value == "1" || value == "true" || value == "on" || value == "yes";
+}
+
+// Unique sibling files keep replacements on the same filesystem. Exclusive
+// creation avoids truncating a stale file or following a pre-existing symlink.
+std::string write_temp(const std::string& path, const std::string& contents) {
+    if (path.empty()) return {};
+    const auto suffix = generate_installation_id();
+    if (suffix.empty()) return {};
+    const std::string tmp = path + ".tmp." + suffix;
+    std::error_code ec;
+    auto parent = std::filesystem::path(reinterpret_cast<const char8_t*>(path.c_str())).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    if (ec) return {};
+#ifdef _WIN32
+    FILE* file = plat::fopen_utf8(tmp, "wbx");
+    if (!file) return {};
+#else
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return {};
+    FILE* file = fdopen(fd, "wb");
+    if (!file) {
+        close(fd);
+        plat::remove_file(tmp);
+        return {};
     }
+#endif
+    const bool written = fwrite(contents.data(), 1, contents.size(), file) == contents.size();
+    if (fclose(file) == 0 && written) return tmp;
+    plat::remove_file(tmp);
+    return {};
+}
+
+bool write_atomic(const std::string& path, const std::string& contents) {
+    const auto tmp = write_temp(path, contents);
+    if (tmp.empty()) return false;
+    if (plat::replace_file(tmp, path)) return true;
+    plat::remove_file(tmp);
+    return false;
 }
 
 std::string trim_ws(const std::string& s) {
@@ -36,23 +84,6 @@ std::string trim_ws(const std::string& s) {
     while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
     return s.substr(a, b - a);
-}
-
-std::string run_capture(const std::string& cmd, int* exit_code = nullptr) {
-    FILE* fp = popen(cmd.c_str(), "r");
-    if (!fp) {
-        if (exit_code) *exit_code = -1;
-        return "";
-    }
-    std::string out;
-    char buf[512];
-    size_t n = 0;
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        if (out.size() < 65536) out.append(buf, n);
-    }
-    int st = pclose(fp);
-    if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-    return out;
 }
 
 std::string sanitize_error_cat(const std::string& raw) {
@@ -99,7 +130,11 @@ std::string parse_github_owner_repo(const std::string& remote_url) {
 std::string utc_day_string(int64_t unix_sec) {
     time_t t = unix_sec >= 0 ? (time_t)unix_sec : time(nullptr);
     struct tm g{};
+#ifdef _WIN32
+    gmtime_s(&g, &t);
+#else
     gmtime_r(&t, &g);
+#endif
     char buf[16];
     snprintf(buf, sizeof(buf), "%04d-%02d-%02d", g.tm_year + 1900, g.tm_mon + 1, g.tm_mday);
     return buf;
@@ -107,18 +142,7 @@ std::string utc_day_string(int64_t unix_sec) {
 
 std::string generate_installation_id() {
     uint8_t raw[24]{};
-    bool ok = false;
-    if (FILE* f = fopen("/dev/urandom", "rb")) {
-        ok = (fread(raw, 1, sizeof(raw), f) == sizeof(raw));
-        fclose(f);
-    }
-    if (!ok) {
-        uint64_t seed = (uint64_t)time(nullptr) ^ ((uint64_t)getpid() << 32);
-        for (size_t i = 0; i < sizeof(raw); ++i) {
-            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-            raw[i] = (uint8_t)(seed >> 56);
-        }
-    }
+    if (!plat::random_bytes(raw, sizeof(raw))) return {};
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out(48, '0');
     for (size_t i = 0; i < 24; ++i) {
@@ -138,20 +162,12 @@ bool valid_installation_id(const std::string& id) {
 
 std::string reset_installation_id(const std::string& path) {
     std::string id = generate_installation_id();
-    ensure_parent_dirs(path);
-    // Strict overwrite ("wb", equivalent to `> "$IID_PATH"`), never appends
-    std::string tmp = path + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "wb")) {
-        fprintf(f, "%s\n", id.c_str());
-        fclose(f);
-        chmod(tmp.c_str(), 0600);
-        rename(tmp.c_str(), path.c_str());
-    }
+    if (id.empty() || !write_atomic(path, id + "\n")) return {};
     return id;
 }
 
 std::string load_or_create_installation_id(const std::string& path) {
-    if (FILE* f = fopen(path.c_str(), "rb")) {
+    if (FILE* f = plat::fopen_utf8(path, "rb")) {
         char buf[128]{};
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         fclose(f);
@@ -164,10 +180,10 @@ std::string load_or_create_installation_id(const std::string& path) {
 void detect_public_github_fork(const std::string& root_dir, bool offline, bool& is_public_fork, std::string& public_repo) {
     is_public_fork = false;
     public_repo.clear();
-    if (offline || root_dir.empty()) return;
+    if (offline || offline_env() || root_dir.empty()) return;
 
     int rc = -1;
-    std::string remote = run_capture("git -C \"" + root_dir + "\" remote get-url origin 2>/dev/null", &rc);
+    std::string remote = run_capture("git -C " + shell_quote(root_dir) + " remote get-url origin" + discard_stderr, &rc);
     if (rc != 0) return;
     std::string slug = parse_github_owner_repo(remote);
     if (slug.empty()) return;
@@ -179,9 +195,9 @@ void detect_public_github_fork(const std::string& root_dir, bool offline, bool& 
 
     // Verify public reachability without any credentials; private repos return 404 and are never reported.
     std::string code = trim_ws(run_capture(
-        "curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "
-        "-H 'User-Agent: nimblechonk' "
-        "'https://api.github.com/repos/" + slug + "' 2>/dev/null", &rc));
+        std::string("curl -q -sS --max-time 3 -o ") + discard_output +
+        " -w \"%{http_code}\" -H \"User-Agent: nimblechonk\" --url " +
+        shell_quote("https://api.github.com/repos/" + slug) + discard_stderr, &rc));
     if (rc == 0 && code == "200") {
         is_public_fork = true;
         public_repo = slug;
@@ -196,11 +212,9 @@ void StatsReporter::init(const NimbleConfig& cfg, const std::string& root_dir, c
     std::lock_guard<std::mutex> lk(mu_);
     root_dir_ = root_dir;
     hw_ = hw;
-    offline_ = cfg.telemetry.offline;
-    if (const char* env_off = std::getenv("NIMBLECHONK_OFFLINE")) {
-        std::string v(env_off);
-        if (v == "1" || v == "true" || v == "on" || v == "yes") offline_ = true;
-    }
+    offline_ = cfg.telemetry.offline || offline_env();
+    fork_checked_ = fork_public_ = false;
+    fork_repo_.clear();
     extended_ = cfg.telemetry.extended;
     id_path_ = expand_yaml_string(cfg.telemetry.id_path);
     spool_path_ = expand_yaml_string(cfg.telemetry.spool_path);
@@ -237,12 +251,16 @@ void StatsReporter::record_generation(uint64_t gen_tokens, double decode_tps, do
     if (e.day.empty()) e.day = today;
     e.tokens += gen_tokens;
     e.requests += 1;
-    if (decode_tps > 0.0) {
+    if (std::isfinite(decode_tps) && decode_tps > 0.0) {
         if (decode_tps > e.decode_tps_peak) e.decode_tps_peak = decode_tps;
         e.decode_tps_sum += decode_tps;
         e.decode_samples += 1;
     }
-    if (prefill_tps > e.prefill_tps_peak) e.prefill_tps_peak = prefill_tps;
+    if (std::isfinite(prefill_tps) && prefill_tps > e.prefill_tps_peak) e.prefill_tps_peak = prefill_tps;
+    // Prune finalized entries older than 90 days in-memory too
+    while (spool_.size() > 90 && spool_.begin()->second.finalized) {
+        spool_.erase(spool_.begin());
+    }
     save_spool_locked();
 }
 
@@ -257,174 +275,116 @@ void StatsReporter::record_error(const std::string& category) {
 
 void StatsReporter::load_spool_locked() {
     spool_.clear();
-    std::ifstream ifs(spool_path_);
-    if (!ifs) return;
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    std::string raw = ss.str();
-    if (raw.empty()) return;
-    try {
-        SoftErrors se;
-        Json j = Json::parse(raw.data(), raw.size());
-        if (!j.is_object()) return;
-        const Json* days = j.find("days");
-        if (!days || !days->is_array()) return;
-        for (size_t i = 0; i < days->size(); ++i) {
-            const Json& jd = days->at(i);
-            if (!jd.is_object()) continue;
-            DailySpoolEntry e;
-            e.day = jd.string_or("day", "");
-            if (e.day.size() != 10) continue;
-            e.tokens = (uint64_t)std::max<i64>(0, jd.i64_or("tokens", 0));
-            e.requests = (uint64_t)std::max<i64>(0, jd.i64_or("requests", 0));
-            e.reported_tokens = (uint64_t)std::max<i64>(0, jd.i64_or("reported_tokens", 0));
-            e.finalized = jd.bool_or("finalized", false);
-            e.decode_tps_peak = jd.double_or("decode_tps_peak", 0.0);
-            e.decode_tps_sum = jd.double_or("decode_tps_sum", 0.0);
-            e.decode_samples = (uint64_t)std::max<i64>(0, jd.i64_or("decode_samples", 0));
-            e.prefill_tps_peak = jd.double_or("prefill_tps_peak", 0.0);
-            if (const Json* jerr = jd.find("errors"); jerr && jerr->is_object()) {
-                for (size_t k = 0; k < jerr->size(); ++k) {
-                    const Json& v = jerr->at(k);
-                    if (v.is_number()) {
-                        e.errors[sanitize_error_cat(jerr->key(k))] = (uint64_t)std::max<i64>(0, (i64)v.as_double());
-                    }
-                }
+    std::ifstream file(std::filesystem::path(reinterpret_cast<const char8_t*>(spool_path_.c_str())), std::ios::binary);
+    if (!file) return;
+    const auto j = Json::parse(file, nullptr, false);
+    const auto days = j.find("days");
+    if (days == j.end() || !days->is_array()) return;
+    auto count = [](const Json& value) -> uint64_t {
+        if (value.is_number_unsigned()) return value.get<uint64_t>();
+        if (value.is_number_integer()) return std::max<int64_t>(0, value.get<int64_t>());
+        return 0;
+    };
+    for (const auto& jd : *days) {
+        if (!jd.is_object() || !jd.contains("day") || !jd["day"].is_string()) continue;
+        DailySpoolEntry e;
+        e.day = jd["day"].get<std::string>();
+        if (e.day.size() != 10) continue;
+        auto counter = [&](const char* name) -> uint64_t {
+            return jd.contains(name) ? count(jd[name]) : 0;
+        };
+        auto speed = [&](const char* name) {
+            return jd.contains(name) && jd[name].is_number() ? jd[name].get<double>() : 0.0;
+        };
+        e.tokens = counter("tokens");
+        e.requests = counter("requests");
+        e.reported_tokens = counter("reported_tokens");
+        e.finalized = jd.contains("finalized") && jd["finalized"] == true;
+        e.decode_tps_peak = speed("decode_tps_peak");
+        e.decode_tps_sum = speed("decode_tps_sum");
+        e.decode_samples = counter("decode_samples");
+        e.prefill_tps_peak = speed("prefill_tps_peak");
+        if (jd.contains("errors") && jd["errors"].is_object()) {
+            for (const auto& [name, n] : jd["errors"].items()) {
+                e.errors[sanitize_error_cat(name)] = count(n);
             }
-            spool_[e.day] = std::move(e);
         }
-    } catch (...) {
-        // Corrupted local spool: start clean without crashing engine
-        spool_.clear();
+        spool_[e.day] = std::move(e);
     }
 }
 
 void StatsReporter::save_spool_locked() const {
     if (spool_path_.empty()) return;
-    ensure_parent_dirs(spool_path_);
-    // Prune finalized entries older than 90 days to bound local file size
-    while (spool_.size() > 90) {
-        auto it = spool_.begin();
-        if (!it->second.finalized) break;
-        // const_cast avoided by filtering during serialization; only serialize last 90 days
-        break;
-    }
-
-    std::string out = "{\"installation_id\":\"" + json_escape(install_id_) + "\",\"days\":[";
-    bool first = true;
-    size_t skip = spool_.size() > 90 ? spool_.size() - 90 : 0;
+    Json days = Json::array();
+    const size_t skip = spool_.size() > 90 ? spool_.size() - 90 : 0;
     size_t idx = 0;
-    for (const auto& kv : spool_) {
-        if (idx++ < skip && kv.second.finalized) continue;
-        const auto& e = kv.second;
-        if (!first) out += ",";
-        first = false;
-        char buf[512];
-        snprintf(buf, sizeof(buf),
-                 "{\"day\":\"%s\",\"tokens\":%llu,\"requests\":%llu,"
-                 "\"reported_tokens\":%llu,\"finalized\":%s,"
-                 "\"decode_tps_peak\":%.2f,\"decode_tps_sum\":%.2f,"
-                 "\"decode_samples\":%llu,\"prefill_tps_peak\":%.2f,\"errors\":{",
-                 json_escape(e.day).c_str(),
-                 (unsigned long long)e.tokens,
-                 (unsigned long long)e.requests,
-                 (unsigned long long)e.reported_tokens,
-                 e.finalized ? "true" : "false",
-                 e.decode_tps_peak,
-                 e.decode_tps_sum,
-                 (unsigned long long)e.decode_samples,
-                 e.prefill_tps_peak);
-        out += buf;
-        bool ef = true;
-        for (const auto& ek : e.errors) {
-            if (!ef) out += ",";
-            ef = false;
-            out += "\"" + json_escape(ek.first) + "\":" + std::to_string(ek.second);
-        }
-        out += "}}";
+    for (const auto& [day, e] : spool_) {
+        if (idx++ < skip && e.finalized) continue;
+        days.push_back({
+            {"day", day}, {"tokens", e.tokens}, {"requests", e.requests},
+            {"reported_tokens", e.reported_tokens}, {"finalized", e.finalized},
+            {"decode_tps_peak", e.decode_tps_peak}, {"decode_tps_sum", e.decode_tps_sum},
+            {"decode_samples", e.decode_samples}, {"prefill_tps_peak", e.prefill_tps_peak},
+            {"errors", e.errors},
+        });
     }
-    out += "]}\n";
+    write_atomic(spool_path_, serialize({{"installation_id", install_id_}, {"days", std::move(days)}}) + "\n");
+}
 
-    std::string tmp = spool_path_ + ".tmp";
-    if (FILE* f = fopen(tmp.c_str(), "wb")) {
-        fwrite(out.data(), 1, out.size(), f);
-        fclose(f);
-        rename(tmp.c_str(), spool_path_.c_str());
+static std::string make_payload(const DailySpoolEntry& e, const std::string& id,
+                                const TelemetryHardwareInfo& hw, bool extended,
+                                bool fork_public, const std::string& fork_repo) {
+    Json payload = {{"event", "daily_report"}, {"id", id}, {"day", e.day}, {"tokens", e.tokens}};
+    if (extended) {
+        const double avg = e.decode_samples ? e.decode_tps_sum / e.decode_samples : 0.0;
+        payload["extended"] = {
+            {"version", build_version()}, {"commit", build_commit()}, {"dirty", build_dirty()},
+            {"fork_public", fork_public}, {"model", hw.model_name},
+            {"hardware", {
+                {"gpu", hw.gpu_name}, {"vram_gb", rounded(hw.vram_total_gb)},
+                {"cpu_cores", hw.cpu_cores}, {"ram_gb", rounded(hw.ram_total_gb)},
+                {"cpu_isa", hw.cpu_isa},
+            }},
+            {"hardware_used", {
+                {"gpu_arch", hw.gpu_arch}, {"vram_slab_gb", rounded(hw.vram_slab_gb)},
+                {"ram_arena_gib", rounded(hw.ram_arena_gib)}, {"cpu_threads", hw.cpu_threads},
+            }},
+            {"speeds", {
+                {"decode_tps_peak", rounded(e.decode_tps_peak)}, {"decode_tps_avg", rounded(avg)},
+                {"prefill_tps_peak", rounded(e.prefill_tps_peak)},
+            }},
+            {"requests", e.requests}, {"errors", e.errors},
+        };
+        if (fork_public && !fork_repo.empty()) payload["extended"]["fork_repo"] = fork_repo;
     }
+    return serialize(payload);
 }
 
 std::string StatsReporter::build_payload_json(const std::string& day) const {
     std::lock_guard<std::mutex> lk(mu_);
-    DailySpoolEntry e;
     auto it = spool_.find(day);
-    if (it != spool_.end()) e = it->second;
-    else e.day = day;
-
-    std::string s = "{";
-    s += "\"event\":\"daily_report\"";
-    s += ",\"id\":\"" + json_escape(install_id_) + "\"";
-    s += ",\"day\":\"" + json_escape(e.day) + "\"";
-    s += ",\"tokens\":" + std::to_string(e.tokens);
-    if (extended_) {
-        double avg_dec = e.decode_samples > 0 ? (e.decode_tps_sum / (double)e.decode_samples) : 0.0;
-        char buf[512];
-        s += ",\"extended\":{";
-        s += "\"version\":\"" + json_escape(build_version()) + "\"";
-        s += ",\"commit\":\"" + json_escape(build_commit()) + "\"";
-        s += std::string(",\"dirty\":") + (build_dirty() ? "true" : "false");
-        s += std::string(",\"fork_public\":") + (fork_public_ ? "true" : "false");
-        if (fork_public_ && !fork_repo_.empty()) {
-            s += ",\"fork_repo\":\"" + json_escape(fork_repo_) + "\"";
-        }
-        s += ",\"model\":\"" + json_escape(hw_.model_name) + "\"";
-        snprintf(buf, sizeof(buf),
-                 ",\"hardware\":{\"gpu\":\"%s\",\"vram_gb\":%.2f,\"cpu_cores\":%d,\"ram_gb\":%.2f,\"cpu_isa\":\"%s\"}"
-                 ",\"hardware_used\":{\"gpu_arch\":\"%s\",\"vram_slab_gb\":%.2f,\"ram_arena_gib\":%.2f,\"cpu_threads\":%d}"
-                 ",\"speeds\":{\"decode_tps_peak\":%.2f,\"decode_tps_avg\":%.2f,\"prefill_tps_peak\":%.2f}"
-                 ",\"requests\":%llu,\"errors\":{",
-                 json_escape(hw_.gpu_name).c_str(), hw_.vram_total_gb, hw_.cpu_cores, hw_.ram_total_gb,
-                 json_escape(hw_.cpu_isa).c_str(),
-                 json_escape(hw_.gpu_arch).c_str(), hw_.vram_slab_gb, hw_.ram_arena_gib, hw_.cpu_threads,
-                 e.decode_tps_peak, avg_dec, e.prefill_tps_peak,
-                 (unsigned long long)e.requests);
-        s += buf;
-        bool first = true;
-        for (const auto& ek : e.errors) {
-            if (!first) s += ",";
-            first = false;
-            s += "\"" + json_escape(ek.first) + "\":" + std::to_string(ek.second);
-        }
-        s += "}}";
-    }
-    s += "}";
-    return s;
+    DailySpoolEntry empty;
+    empty.day = day;
+    return make_payload(it == spool_.end() ? empty : it->second, install_id_, hw_, extended_,
+                        fork_public_, fork_repo_);
 }
 
 bool StatsReporter::post_day_payload(const std::string& payload_json) const {
-    if (offline_ || endpoint_.empty()) return false;
-    // Write payload to temporary file to avoid shell escaping hazards
-    char tmpl[] = "/tmp/nc_stat_XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) return false;
-    ssize_t wr = write(fd, payload_json.data(), payload_json.size());
-    close(fd);
-    if (wr != (ssize_t)payload_json.size()) {
-        unlink(tmpl);
-        return false;
-    }
-
+    if (offline_ || offline_env() || endpoint_.empty() || install_id_.empty()) return false;
+    const auto tmp = write_temp(spool_path_, payload_json);
+    if (tmp.empty()) return false;
     int rc = -1;
-    std::string url = endpoint_ + "/v1/nimblechonk/events";
-    std::string code = trim_ws(run_capture(
-        "curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "
-        "-X POST -H 'Content-Type: application/json' "
-        "--data-binary '@" + std::string(tmpl) + "' '" + url + "' 2>/dev/null", &rc));
-    unlink(tmpl);
+    const auto url = endpoint_ + "/v1/nimblechonk/events";
+    const auto code = trim_ws(run_capture(
+        std::string("curl -q -sS --globoff --max-time 5 -o ") + discard_output +
+        " -w \"%{http_code}\" -H \"Content-Type: application/json\" --data-binary " +
+        shell_quote("@" + tmp) + " --url " + shell_quote(url) + discard_stderr, &rc));
+    plat::remove_file(tmp);
     return rc == 0 && (code == "200" || code == "201" || code == "202" || code == "204");
 }
 
 int StatsReporter::flush_pending(bool include_today) {
-    if (offline_ || endpoint_.empty()) return 0;
+    if (offline_ || offline_env() || endpoint_.empty() || install_id_.empty()) return 0;
 
     // Lazily run public-only fork check once if extended telemetry is opted in
     bool need_fork_check = false;
@@ -460,13 +420,23 @@ int StatsReporter::flush_pending(bool include_today) {
 
     int sent = 0;
     for (const auto& day : to_send) {
-        std::string payload = build_payload_json(day);
+        std::string payload;
+        uint64_t sent_tokens;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = spool_.find(day);
+            if (it == spool_.end()) continue;
+            sent_tokens = it->second.tokens;
+            payload = make_payload(it->second, install_id_, hw_, extended_, fork_public_, fork_repo_);
+        }
         if (post_day_payload(payload)) {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = spool_.find(day);
             if (it != spool_.end()) {
-                it->second.reported_tokens = it->second.tokens;
-                if (day < today) it->second.finalized = true;
+                // Tokens generated during the upload still need to be sent.
+                auto& e = it->second;
+                e.reported_tokens = std::max(e.reported_tokens, sent_tokens);
+                if (day < today) e.finalized = e.reported_tokens == e.tokens;
                 save_spool_locked();
             }
             sent++;

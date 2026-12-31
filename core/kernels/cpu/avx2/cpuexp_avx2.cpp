@@ -11,7 +11,7 @@ namespace nc {
 namespace {
 
 using namespace ek;
-#define NC_INL inline __attribute__((always_inline))
+#define NC_INL NC_FORCE_INLINE
 
 NC_INL __m256i ld(const u8* p) { return _mm256_loadu_si256((const __m256i*)p); }
 NC_INL void put(u8* p, __m256i v, bool nt) {

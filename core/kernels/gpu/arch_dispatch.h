@@ -14,6 +14,9 @@ enum class GpuArch {
     Hopper = 3,       // sm_90 / sm_90a (H100, H200, GH200, H20)
     BlackwellDC = 4,  // sm_100 / sm_103 (B200, GB200, B300, GB300)
     BlackwellRTX = 5, // sm_120 / sm_121 (RTX 5060–5090, RTX PRO 6000 Blackwell)
+    RDNA2 = 6,        // gfx1030 wave32
+    RDNA3 = 7,        // gfx11 wave32
+    RDNA4 = 8,        // gfx12 wave32
 };
 
 struct GpuKernelProfile {

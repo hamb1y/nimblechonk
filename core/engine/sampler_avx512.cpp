@@ -1,4 +1,5 @@
 // sampler_avx512.cpp — AVX-512 argmax and min_p filter scan (separate AVX-512 translation unit).
+#include <bit>
 #include "sampler_avx512.h"
 
 #include <cmath>
@@ -19,7 +20,7 @@ int sampler_argmax_avx512(const f32* x, int n) {
     const __m512 vm = _mm512_set1_ps(mx);
     for (i = 0; i + 16 <= n; i += 16) {
         __mmask16 k = _mm512_cmp_ps_mask(_mm512_loadu_ps(x + i), vm, _CMP_EQ_OQ);
-        if (k) return i + (int)__builtin_ctz((unsigned)k);
+        if (k) return i + (int)std::countr_zero((unsigned)k);
     }
     for (; i < n; i++) if (x[i] == mx) return i;
     return -1;      // every logit is NaN
@@ -36,7 +37,7 @@ void sampler_filter_scan_avx512(const f32* logits, int n, f32 T, bool scale, f32
         if (!k) continue;
         _mm512_store_ps(tmp, v);
         for (unsigned kk = k; kk; kk &= kk - 1) {
-            int j = __builtin_ctz(kk);
+            int j = std::countr_zero(kk);
             ids.push_back(i + j);
             out_l.push_back(tmp[j]);
         }

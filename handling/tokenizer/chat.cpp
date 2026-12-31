@@ -9,7 +9,7 @@
 
 namespace nc {
 
-static bool effort_ok(const std::string& e) { return e == "low" || e == "high" || e == "max"; }
+static bool effort_ok(const std::string& e) { return e == "none" || e == "low" || e == "high" || e == "max"; }
 
 bool chat_implied_turn(const std::vector<ChatMessage>& messages, size_t i) {
     if (messages[i].role != "user") return false;
@@ -19,7 +19,7 @@ bool chat_implied_turn(const std::vector<ChatMessage>& messages, size_t i) {
 }
 
 std::string chat_error(const std::vector<ChatMessage>& messages, const std::string& effort) {
-    if (!effort_ok(effort)) return "reasoning_effort should be one of low, high, max, got '" + effort + "'";
+    if (!effort_ok(effort)) return "reasoning_effort should be one of none, low, high, max, got '" + effort + "'";
     int index = 0;                                  // counts user messages and assistant messages without tool calls
     for (size_t i = 0; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
@@ -53,8 +53,19 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
 }
 
 std::string model_settings_json(const std::string& effort) {
-    if (!effort_ok(effort)) die("reasoning_effort should be one of low, high, max, got '%s'", effort.c_str());
-    return "{\"reasoning_effort\": \"" + effort + "\"}";
+    if (!effort_ok(effort)) die("reasoning_effort should be one of none, low, high, max, got '%s'", effort.c_str());
+    const std::string& wire_effort = (effort == "none") ? std::string("low") : effort;
+    return "{\"reasoning_effort\": \"" + wire_effort + "\"}";
+}
+
+void chat_append_no_think(const Tekken& tok, const std::string& effort, std::vector<int>& ids) {
+    if (effort != "none") return;
+    const int id_think = tok.find_special("[THINK]");
+    const int id_end_think = tok.find_special("[/THINK]");
+    if (id_think >= 0 && id_end_think >= 0) {
+        ids.push_back(id_think);
+        ids.push_back(id_end_think);
+    }
 }
 
 // The tools block is emitted iff the tool list is non-empty (spec section 4, jinja:33-35): "" and a serialised
@@ -86,9 +97,11 @@ void chat_begin(const Tekken& tok, const std::string* system, const std::string&
 }
 
 bool chat_has_images(const std::vector<ChatMessage>& messages) {
-    for (const ChatMessage& m : messages)
+    for (const ChatMessage& m : messages) {
+        if (m.role != "user" && m.role != "tool") continue;
         for (const ContentPart& p : m.parts)
             if (p.kind == ContentPart::IMAGE) return true;
+    }
     return false;
 }
 
@@ -98,33 +111,48 @@ void chat_user(const Tekken& tok, std::string_view content, std::vector<int>& id
     ids.push_back(tok.special("[/INST]"));
 }
 
+static void emit_mm_parts(const Tekken& tok, const ChatMessage& m, int open_id, int close_id,
+                          int img_id, int img_break_id, int img_end_id,
+                          const std::vector<ImageLayout>& layouts, int& img_cursor,
+                          std::vector<int>& ids, std::vector<PromptEmbedRef>& refs) {
+    ids.push_back(open_id);
+    if (m.parts.empty()) {
+        tok.encode(m.content, ids);
+    } else {
+        for (const ContentPart& part : m.parts) {
+            if (part.kind == ContentPart::TEXT) {
+                if (!part.text.empty()) tok.encode(part.text, ids);
+            } else {
+                if (img_cursor < 0 || img_cursor >= (int)layouts.size())
+                    die("chat_mm: image layout %d missing (have %zu)", img_cursor, layouts.size());
+                const ImageLayout& ly = layouts[(size_t)img_cursor];
+                int patch = 0;
+                for (int r = 0; r < ly.merged_h; r++) {
+                    for (int c = 0; c < ly.merged_w; c++) {
+                        refs.push_back({ids.size(), img_cursor, patch++});
+                        ids.push_back(img_id);
+                    }
+                    ids.push_back(r + 1 < ly.merged_h ? img_break_id : img_end_id);
+                }
+                img_cursor++;
+            }
+        }
+    }
+    ids.push_back(close_id);
+}
+
 void chat_user_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_break_id, int img_end_id,
                   const std::vector<ImageLayout>& layouts, int& img_cursor,
                   std::vector<int>& ids, std::vector<PromptEmbedRef>& refs) {
-    if (m.parts.empty()) {
-        chat_user(tok, m.content, ids);
-        return;
-    }
-    ids.push_back(tok.special("[INST]"));
-    for (const ContentPart& part : m.parts) {
-        if (part.kind == ContentPart::TEXT) {
-            if (!part.text.empty()) tok.encode(part.text, ids);
-        } else {
-            if (img_cursor < 0 || img_cursor >= (int)layouts.size())
-                die("chat_user_mm: image layout %d missing (have %zu)", img_cursor, layouts.size());
-            const ImageLayout& ly = layouts[(size_t)img_cursor];
-            int patch = 0;
-            for (int r = 0; r < ly.merged_h; r++) {
-                for (int c = 0; c < ly.merged_w; c++) {
-                    refs.push_back({ids.size(), img_cursor, patch++});
-                    ids.push_back(img_id);
-                }
-                ids.push_back(r + 1 < ly.merged_h ? img_break_id : img_end_id);
-            }
-            img_cursor++;
-        }
-    }
-    ids.push_back(tok.special("[/INST]"));
+    emit_mm_parts(tok, m, tok.special("[INST]"), tok.special("[/INST]"),
+                  img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
+}
+
+void chat_tool_result_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_break_id, int img_end_id,
+                         const std::vector<ImageLayout>& layouts, int& img_cursor,
+                         std::vector<int>& ids, std::vector<PromptEmbedRef>& refs) {
+    emit_mm_parts(tok, m, tok.special("[TOOL_RESULTS]"), tok.special("[/TOOL_RESULTS]"),
+                  img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
 }
 
 std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
@@ -146,8 +174,9 @@ std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessag
         if (chat_implied_turn(messages, i)) ids.push_back(tok.eos);
         if (m.role == "user") chat_user_mm(tok, m, img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
         else if (m.role == "assistant") chat_assistant(tok, m, ids);
-        else chat_tool_result(tok, m.content, ids);
+        else chat_tool_result_mm(tok, m, img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
     }
+    if (!messages.empty() && messages.back().role != "assistant") chat_append_no_think(tok, effort, ids);
     return ids;
 }
 
@@ -200,6 +229,7 @@ std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>&
         else if (m.role == "assistant") chat_assistant(tok, m, ids);
         else chat_tool_result(tok, m.content, ids);
     }
+    if (!messages.empty() && messages.back().role != "assistant") chat_append_no_think(tok, effort, ids);
     return ids;
 }
 
@@ -253,11 +283,14 @@ std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatM
             chat_assistant(tok, m, ids);
             if (!m.reasoning.empty()) e.reasoning_tokens = 2 + (int)tok.encode(m.reasoning).size();
         } else {
-            chat_tool_result(tok, m.content, ids);
+            const int c0 = img_cursor;
+            chat_tool_result_mm(tok, m, img_id, img_break_id, img_end_id, layouts, img_cursor, ids, refs);
+            for (int k = c0; k < img_cursor; k++) e.image_tokens += layouts[(size_t)k].merged_h * (layouts[(size_t)k].merged_w + 1);
         }
         e.tokens = (int)(ids.size() - a);
         c.messages.push_back(std::move(e));
     }
+    if (!messages.empty() && messages.back().role != "assistant") chat_append_no_think(tok, effort, ids);
     return ids;
 }
 
@@ -460,7 +493,10 @@ OutputParser::Result OutputParser::result() const {
     Result r;
     r.reasoning = strip_ws(reasoning, false, true);
     r.content = tool_calls.empty() ? content : strip_ws(content, true, true);
-    for (const ToolCall& c : tool_calls) r.tool_calls.push_back(ToolCall{strip_ws(c.name, true, true), first_json_value(c.arguments)});
+    for (const ToolCall& c : tool_calls) {
+        auto name = strip_space(c.name);
+        if (!name.empty()) r.tool_calls.push_back({std::move(name), first_json_value(c.arguments)});
+    }
     r.has_reasoning = saw_think;
     r.finished = done;
     return r;
@@ -586,11 +622,15 @@ static void py_dump(std::string& o, const Json& v) {
     }
 }
 
+std::string json_canonical(const Json& v) {
+    std::string o;
+    py_dump(o, v);
+    return o;
+}
+
 std::string tools_json_canonical(const Json& tools) {
     if (!tools.is_array() || tools.size() == 0) return std::string();
-    std::string o;
-    py_dump(o, tools);
-    return o;
+    return json_canonical(tools);
 }
 
 } // namespace nc

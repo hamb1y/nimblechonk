@@ -1,6 +1,7 @@
 // arch_dispatch.cpp — Runtime GPU architecture dispatcher across Ampere, Ada, Hopper, and Blackwell.
 #include "arch_dispatch.h"
 #include "cuda.h"
+#include "hip_target.h"
 #include "blackwell/blackwell_kernels.h"
 #include "blackwell/blackwell_dc_kernels.h"
 #include "hopper/hopper_kernels.h"
@@ -59,7 +60,23 @@ GpuKernelProfile resolve_profile(int sm, const char* dev_name) {
 
 const GpuKernelProfile& kernel_profile() {
     static const GpuKernelProfile prof = []() {
+#ifdef NC_HIP
+        GpuKernelProfile p;
+        const int gen = hip_generation(arch_nvrtc_target(), 32);
+        NC_CHECK(gen, "HIP profile requested before device initialization");
+        switch (gen) {
+        case 2: p.arch = GpuArch::RDNA2; p.name = "rdna2"; break;
+        case 3: p.arch = GpuArch::RDNA3; p.name = "rdna3"; break;
+        case 4: p.arch = GpuArch::RDNA4; p.name = "rdna4"; break;
+        }
+        p.sm = 0;
+        p.has_tc_bf16 = p.has_l2_evict_first = false;
+        p.gemm_tc_bm_large = p.gemm_tc_bm_small = p.pexp_tc_default = 0;
+        p.nvrtc_defines = {strf("NC_GPU_ARCH_RDNA%d=1", gen),
+                           "NC_HAS_TC_BF16=0", "NC_HAS_HW_E4M3=0", "NC_HAS_L2_EVICT_FIRST=0", "NC_HAS_NVFP4=0"};
+#else
         GpuKernelProfile p = resolve_profile(arch(), device_name());
+#endif
         p.sm_count = sm_count();
         p.l2_bytes = l2_cache_bytes();
         p.max_smem_per_sm = max_smem_per_sm();
@@ -71,6 +88,9 @@ const GpuKernelProfile& kernel_profile() {
 
 std::string kernel_profile_desc() {
     const GpuKernelProfile& p = kernel_profile();
+#ifdef NC_HIP
+    return strf("%s (%s, wave32) software kernels", p.name, arch_nvrtc_target().c_str());
+#else
     char buf[320];
     snprintf(buf, sizeof(buf),
              "%s (sm_%d): TC-BF16=%s, HW-E4M3=%s, L2-evict=%s, NVFP4=%s%s%s%s",
@@ -83,6 +103,7 @@ std::string kernel_profile_desc() {
              p.has_tcgen05 ? ", tcgen05=on" : "",
              p.has_mma_block_scale ? ", mma-bs=on" : "");
     return buf;
+#endif
 }
 
 } // namespace nc::gpu

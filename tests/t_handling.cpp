@@ -687,11 +687,52 @@ static void test_live_localhost_httplib_server() {
     fs::remove_all(tmp_base);
 }
 
-int main() {
+static void test_release_regressions() {
+    const std::string compacted = R"({"messages":[{"role":"user","content":"question"},
+        {"role":"assistant","content":"answer"},{"role":"assistant","content":"summary"},
+        {"role":"user","content":"continue"}],"reasoning":{"effort":"xhigh"}})";
+    ChatCompletionRequest chat;
+    TokenizeRequest tok;
+    std::string err;
+    check(parse_chat_completion_request(compacted, "low", 100, 1, false, chat, err) &&
+          parse_tokenize_request(compacted, "low", tok, err) &&
+          chat.msgs.size() == 3 && tok.msgs.size() == 3 &&
+          chat.msgs[1].content == "answer\n\nsummary" && chat.msgs[1].content == tok.msgs[1].content &&
+          chat.effort == "max" && tok.effort == chat.effort, "Pi compaction matches /tokenize");
+    nljson body = nljson::parse(compacted);
+    body["enable_thinking"] = false;
+    body["messages"] = nljson::parse(R"([{"role":"user","content":"look"},
+        {"role":"assistant","tool_calls":[{"function":{"name":"screenshot","arguments":null}}]},
+        {"role":"tool","content":[]}])");
+    body["messages"][2]["content"].push_back({{"type","image_url"},{"image_url",{{"url",kTinyPngDataUrl}}}});
+    check(parse_chat_completion_request(body.dump(), "high", 100, 1, true, chat, err) &&
+          chat.effort == "none" && chat_has_images(chat.msgs) && chat.msgs.back().role == "tool",
+          "tool result image accepted with thinking disabled");
+    check(!parse_chat_completion_request(body.dump(), "high", 100, 1, false, chat, err),
+          "tool result image requires vision");
+    for (const auto& invalid : {"\"temperature\":-1", "\"top_p\":0", "\"min_p\":2",
+                               "\"top_k\":0.5", "\"max_tokens\":4294967296", "\"seed\":1.25", "\"n\":2"}) {
+        TextCompletionRequest text;
+        check(!parse_text_completion_request(std::string("{\"prompt\":\"test\",") + invalid + "}",
+                                             100, 123, text, err) && !err.empty(), invalid);
+    }
+    SseDeltaFormatter fmt("test", 0, "test", "fp");
+    auto wire = fmt.format_deltas({{OutputParser::TOOL_NAME, 0, "  "},
+                                   {OutputParser::TOOL_ARGS, 0, "{}"},
+                                   {OutputParser::TOOL_NAME, 1, "ping"},
+                                   {OutputParser::TOOL_ARGS, 1, "  "}}, true);
+    auto chunks = split_sse_data_lines(wire);
+    check(chunks.size() == 1 && wire.find("call_test_0") != std::string::npos &&
+          wire.find("\"arguments\":\"{}\"") != std::string::npos,
+          "SSE omits invalid calls and numbers remaining tools densely");
+}
+
+int main(int argc, char** argv) {
+    test_release_regressions();
     test_openai_request_parsing();
     test_sse_and_json_serialization();
     test_path_safety_unit();
-    test_live_localhost_httplib_server();
+    if (argc != 2 || std::string(argv[1]) != "--no-network") test_live_localhost_httplib_server();
 
     printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -28,7 +28,11 @@ static std::string g_name;
 template <class T> static void sym(plat::LibHandle h, const char* n, T& fp) { fp = (T)plat::dl_sym(h, n); }
 
 static plat::LibHandle load_dll() {
+#ifdef NC_HIP
+    return nullptr; // NVML device 0 may belong to a different card.
+#else
     return plat::dl_open_system("nvml");
+#endif
 }
 
 static bool open_locked() {

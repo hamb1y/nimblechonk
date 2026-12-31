@@ -1,6 +1,16 @@
 ![NimbleChonk](assets/logos/nimblechonk-logo.png)
 
-> **Currently tested and maintained on Linux + NVIDIA Blackwell (`sm_120`). Multi-arch GPU support (Ampere / Ada / Hopper / Blackwell DC) is in active development — PRs welcome.**
+### v1.4 hardware preview
+
+Linux with NVIDIA CUDA remains the default build. The published benchmarks below cover the original hardware and workloads. The new targets still need end-to-end inference and token parity checks.
+
+| Target | Build path |
+|---|---|
+| NVIDIA Ampere, Ada, Hopper, Blackwell | CUDA with runtime NVRTC target selection. Set `NC_NVRTC` to override compiler discovery. |
+| AMD RDNA 3 and 4, plus RX 6800 (`gfx1030`) | [Experimental Linux HIP build](docs/hip.md) with ROCm, HIPRTC and wave32 |
+| Windows x64 with NVIDIA | [Preliminary Windows build](docs/WINDOWS.md) with Visual Studio 2022, clang-cl, Ninja and vcpkg |
+
+See the [v1.4 release notes](CHANGELOG.md) for configuration migration and verification.
 
 ### One-Line Install (Linux)
 
@@ -50,7 +60,7 @@ Hardware: **RTX 5070 Ti 16 GB** (`sm_120`), **Ryzen 9 9900X** (Zen 5 AVX-512), *
 
 **Non-AVX-512 CPU:** RTX 5070 Ti 16 GB + **Core i7-14700** (AVX-VNNI) + 64 GB DDR5 — **183 tok/s** warm decode, **3,406 tok/s** prefill @ 109K (plain AVX2 within ~2%). Full numbers & reproduction commands: **[BENCHMARKS.md](BENCHMARKS.md)**.
 
-> **Quantization note:** Default config achieves **100.00% (`256/256`) Top-1 match** and **`0.00034` median KLD** vs BF16 while freeing ~850 MiB VRAM. All 14,336 routed experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`).
+> **Quantization note:** On a short 256-position check, the default config achieved **100.00% (`256/256`) Top-1 match** and **`0.00034` median KLD** vs BF16 while freeing ~850 MiB VRAM. All 14,336 routed experts stay full native MXFP4 and `lm_head` stays certified exact BF16 (`head2`). A [community full-vocabulary comparison](https://github.com/hamb1y/nimblechonk/issues/10) over 4,088 positions reported 95.377% Top-1 agreement and 0.012339 mean KLD with NVFP4 GDP, versus 96.526% and 0.007746 with MXFP8 GDP. The reference model and sample differ from the short check.
 
 ---
 

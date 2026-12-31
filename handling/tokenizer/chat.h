@@ -44,7 +44,7 @@ struct ChatMessage {
     std::string content;
     std::string reasoning;      // assistant only: replayed as [THINK]..[/THINK] before the content
     std::vector<ToolCall> tool_calls;   // assistant only
-    std::vector<ContentPart> parts;     // optional multimodal parts (user only; empty => plain `content`)
+    std::vector<ContentPart> parts;     // optional multimodal parts (user or tool; empty => plain `content`)
     int index = -1;                     // its place in the request, for messages and counts that name it (the server joins user messages
                                         // that follow each other); -1: its place in the list
 };
@@ -71,8 +71,11 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
 // user message. It is what the chat page sends for this case.
 bool chat_implied_turn(const std::vector<ChatMessage>& messages, size_t i);
 
-// Exactly {"reasoning_effort": "<effort>"} (one space after the colon). Dies unless effort is low, high or max.
+// Exactly {"reasoning_effort": "<effort>"} (one space after the colon). Maps "none" -> "low" for [MODEL_SETTINGS];
+// dies unless effort is none, low, high or max.
 std::string model_settings_json(const std::string& reasoning_effort);
+// Appends [THINK][/THINK] when reasoning_effort == "none" (pre-closed empty thinking block).
+void chat_append_no_think(const Tekken& tok, const std::string& reasoning_effort, std::vector<int>& ids);
 
 // The whole prompt, ready for prefill. Dies with the message of chat_error() on an invalid conversation and if a
 // special token the conversation needs is absent from the tokenizer. tools_json, if not empty, is the already
@@ -88,6 +91,9 @@ void chat_user(const Tekken& tok, std::string_view content, std::vector<int>& id
 void chat_user_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_break_id, int img_end_id,
                   const std::vector<ImageLayout>& layouts, int& img_cursor,
                   std::vector<int>& ids, std::vector<PromptEmbedRef>& refs);
+void chat_tool_result_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_break_id, int img_end_id,
+                         const std::vector<ImageLayout>& layouts, int& img_cursor,
+                         std::vector<int>& ids, std::vector<PromptEmbedRef>& refs);
 std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages,
                                  const std::string& reasoning_effort, int img_id, int img_break_id, int img_end_id,
                                  const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
@@ -125,6 +131,8 @@ std::string tools_error(const Json& tools);
 // separators ", " and ": ", non-ASCII kept as UTF-8, '/' not escaped, numbers as Python's json.dumps writes them.
 // The same JSON value always gives the same bytes (the cached prefix stays valid). "" for an empty array.
 std::string tools_json_canonical(const Json& tools);
+// Canonical Python-style JSON serialization of any Json value (used for object-typed tool_call arguments).
+std::string json_canonical(const Json& v);
 
 // State machine over GENERATED ids (spec section 6). Always starts in CONTENT, whatever the prompt contained.
 //   output := [THINK reasoning /THINK] content (TOOL_CALLS name ARGS json)* EOS

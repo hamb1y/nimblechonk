@@ -15,10 +15,17 @@ typedef unsigned int u32;
 struct Row { uint4 a, b; uint2 g; u32 g2, t; };
 // The rows are read once per product, so their lines leave the L2 first: what was read ahead for the kernels behind the product stays.
 typedef unsigned long long Policy;
+#ifdef NC_HIP
+__device__ __forceinline__ Policy evict_first() { return 0; }
+__device__ __forceinline__ uint4 ld4(const void* q, Policy) { return *(const uint4*)q; }
+__device__ __forceinline__ uint2 ld2(const void* q, Policy) { return *(const uint2*)q; }
+__device__ __forceinline__ u32 ld1(const void* q, Policy) { return *(const u32*)q; }
+#else
 __device__ __forceinline__ Policy evict_first() { Policy p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
 __device__ __forceinline__ uint4 ld4(const void* q, Policy p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
 __device__ __forceinline__ uint2 ld2(const void* q, Policy p) { uint2 v; asm("ld.global.L2::cache_hint.v2.b32 {%0,%1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(q), "l"(p)); return v; }
 __device__ __forceinline__ u32 ld1(const void* q, Policy p) { u32 v; asm("ld.global.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(v) : "l"(q), "l"(p)); return v; }
+#endif
 __device__ __forceinline__ u32 nib15(u32 v) { v &= v >> 1; v &= v >> 2; return v; }    // bit 4k set iff nibble k == 15
 __device__ __forceinline__ int scan(int v, int lane) {                                 // exclusive prefix sum over the warp
     int s = v;

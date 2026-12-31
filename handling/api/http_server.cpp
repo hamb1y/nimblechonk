@@ -9,10 +9,12 @@
 #endif
 #include <httplib.h>
 #include <json.hpp>
-#include <unistd.h>
+#include "platform/mem.h"
 #include "platform/cpu.h"
 
+#include <algorithm>
 #include <chrono>
+#include <exception>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -78,53 +80,135 @@ struct ActiveReqGuard {
     }
 };
 
+// The worker waits for the first SSE event or a completed JSON response.
+// One pending event bounds memory for slow readers. Only the HTTP worker
+// touches DataSink, and the response releaser unblocks a stalled producer
+// even when httplib fails to send headers and never enters the provider.
+struct EngJob {
+    std::function<void(EngJob&)> fn;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool abandoned = false;
+    std::string pending;
+
+    // Engine-owned until done. A completed stream ends with body (or an
+    // error event if generation failed after the first progress update).
+    bool streaming = false;
+    std::function<bool()> disconnected;
+    int status = 503;
+    std::string body;
+    std::exception_ptr exception;
+
+    bool cancelled() {
+        std::lock_guard<std::mutex> lk(mu);
+        return abandoned || (!streaming && disconnected && disconnected());
+    }
+
+    void write(std::string event) {
+        if (event.empty()) return;
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return pending.empty() || abandoned; });
+        if (abandoned) return;
+        streaming = true;
+        pending = std::move(event);
+        cv.notify_one();
+    }
+
+    void finish() {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+        cv.notify_one();
+    }
+
+    void abandon() {
+        std::lock_guard<std::mutex> lk(mu);
+        abandoned = true;
+        cv.notify_one();
+    }
+
+    bool provide(httplib::DataSink& sink) {
+        std::unique_lock<std::mutex> lk(mu);
+        while (!done && pending.empty()) {
+            if (!sink.is_writable()) return false;
+            cv.wait_for(lk, std::chrono::milliseconds(200));
+        }
+        if (!pending.empty()) {
+            std::string event;
+            event.swap(pending);
+            cv.notify_one();
+            lk.unlock();
+            return sink.write(event.data(), event.size());
+        }
+        lk.unlock();
+        if (exception) {
+            status = 500;
+            body = make_error_json("internal server error", "server_error");
+        }
+        if (body.empty()) return false;
+        if (status != 200) body = "data: " + body + "\n\ndata: [DONE]\n\n";
+        if (!sink.write(body.data(), body.size())) return false;
+        sink.done();
+        return true;
+    }
+};
+
+void respond(const std::shared_ptr<EngJob>& job, httplib::Response& res) {
+    std::unique_lock<std::mutex> lk(job->mu);
+    job->cv.wait(lk, [&] { return job->done || !job->pending.empty(); });
+    if (job->pending.empty()) {
+        if (job->exception) std::rethrow_exception(job->exception);
+        if (job->body.empty()) {
+            set_json_response(res, 503, make_error_json("server shutting down", "server_error"));
+        } else {
+            set_json_response(res, job->status, job->body);
+        }
+        return;
+    }
+    lk.unlock();
+    try {
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("X-Accel-Buffering", "no");
+        res.set_chunked_content_provider(
+            "text/event-stream; charset=utf-8",
+            [job](size_t, httplib::DataSink& sink) { return job->provide(sink); },
+            [job](bool) { job->abandon(); });
+    } catch (...) {
+        job->abandon();
+        throw;
+    }
+}
+
 struct PrefillHooks {
     std::chrono::steady_clock::time_point last_ping = std::chrono::steady_clock::now();
     std::function<void(int, int)> progress;
     std::function<bool()> cancelled;
+
+    PrefillHooks(EngJob& job, std::atomic<bool>& stop_flag, bool stream) {
+        if (stream) {
+            progress = [this, &job](int done, int total) {
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_ping >= std::chrono::milliseconds(500)) {
+                    last_ping = now;
+                    job.write(": prefilling " + std::to_string(done) + "/" + std::to_string(total) + "\n\n");
+                }
+            };
+        }
+        cancelled = [this, &job, &stop_flag, stream]() {
+            if (stop_flag.load() || job.cancelled()) return true;
+            auto now = std::chrono::steady_clock::now();
+            if (stream && now - last_ping >= std::chrono::seconds(3)) {
+                last_ping = now;
+                job.write(": keepalive\n\n");
+            }
+            return false;
+        };
+    }
 };
 
-void init_streaming_prefill_hooks(PrefillHooks& h,
-                                  httplib::DataSink& sink,
-                                  std::atomic<bool>& stop_flag,
-                                  bool& client_ok) {
-    h.last_ping = std::chrono::steady_clock::now();
-    h.progress = [&h, &sink, &stop_flag, &client_ok](int done, int total) {
-        if (!client_ok) return;
-        if (stop_flag.load() || !sink.is_writable()) {
-            client_ok = false;
-            return;
-        }
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<double>(now - h.last_ping).count() >= 0.5) {
-            h.last_ping = now;
-            char ka[64];
-            int n = snprintf(ka, sizeof(ka), ": prefilling %d/%d\n\n", done, total);
-            if (n > 0 && !sink.write(ka, (size_t)n)) client_ok = false;
-        }
-    };
-    h.cancelled = [&h, &sink, &stop_flag, &client_ok]() -> bool {
-        if (!client_ok) return true;
-        if (stop_flag.load() || !sink.is_writable()) {
-            client_ok = false;
-            return true;
-        }
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<double>(now - h.last_ping).count() >= 3.0) {
-            h.last_ping = now;
-            static constexpr char ka[] = ": keepalive\n\n";
-            if (!sink.write(ka, sizeof(ka) - 1)) {
-                client_ok = false;
-                return true;
-            }
-        }
-        return false;
-    };
-}
-
-void init_nonstream_prefill_hooks(PrefillHooks& h, std::atomic<bool>& stop_flag) {
-    h.progress = {};
-    h.cancelled = [&stop_flag]() -> bool { return stop_flag.load(); };
+std::string run_error_json(const std::string& message, const std::string& code, bool client_error) {
+    return dump_json_safe({{"error", {{"message", message}, {"code", code},
+                            {"type", client_error ? "invalid_request_error" : "server_error"}}}});
 }
 
 bool requires_api_auth(const std::string& path) {
@@ -307,7 +391,8 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                    : (cpu_use_avxvnni() ? "avxvnni" : "avx2"));
         hw.vram_total_gb = tele.vram_total_gb;
         hw.vram_slab_gb = tele.vram_slab_gb;
-        hw.ram_total_gb = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0 * 1024.0);
+        plat::SystemMemory mem;
+        if (plat::query_system_memory(&mem)) hw.ram_total_gb = mem.total_phys / (1024.0 * 1024 * 1024);
         hw.ram_arena_gib = tele.ram_arena_gb;
         hw.cpu_cores = tele.phys_cores_total;
         hw.cpu_threads = tele.phys_cores_used;
@@ -318,31 +403,25 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
 
     // Dedicated engine-thread dispatcher: CUDA Driver API contexts and Tiers/CpuExperts
     // are strictly bound to the thread that called rt.init().
-    struct EngJob {
-        std::function<void()> fn;
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done = false;
-    };
     std::mutex eng_q_mu;
     std::condition_variable eng_q_cv;
-    std::deque<EngJob*> eng_q;
-    bool eng_stopped = false;
-
-    auto run_on_engine = [&](std::function<void()> fn) -> bool {
-        if (stop_flag.load()) return false;
-        EngJob job;
-        job.fn = std::move(fn);
+    std::deque<std::shared_ptr<EngJob>> eng_q;
+    auto run_on_engine = [&](const httplib::Request& req, httplib::Response& res,
+                             std::function<void(EngJob&)> fn) {
+        auto job = std::make_shared<EngJob>();
+        job->fn = std::move(fn);
+        job->disconnected = req.is_connection_closed;
         {
             std::lock_guard<std::mutex> lk(eng_q_mu);
-            if (eng_stopped || stop_flag.load()) return false;
-            eng_q.push_back(&job);
+            if (stop_flag.load()) {
+                set_json_response(res, 503, make_error_json("server shutting down", "server_error"));
+                return;
+            }
+            eng_q.push_back(job);
             tele.queued_count.store((int)eng_q.size());
         }
         eng_q_cv.notify_one();
-        std::unique_lock<std::mutex> lk(job.mu);
-        job.cv.wait(lk, [&] { return job.done; });
-        return !eng_stopped;
+        respond(job, res);
     };
     std::atomic<u64> req_seq{1};
 
@@ -366,20 +445,21 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     mount_telemetry_routes(svr, tele, stop_flag, sse_clients, kMaxSseClients);
 
     // Cache control API
-    svr.Post("/api/cache/clear", [&](const httplib::Request&, httplib::Response& res) {
-        nljson out = {{"ok", false}};
-        run_on_engine([&]() {
+    svr.Post("/api/cache/clear", [&](const httplib::Request& req, httplib::Response& res) {
+        run_on_engine(req, res, [&](EngJob& job) {
+            nljson out;
             rt.clear_kv_and_ckpts();
             rt.update_telemetry(tele);
             server_log("cache: live KV & RAM Radix checkpoints cleared via API");
             out = {{"ok", true}, {"live_tokens", 0}, {"checkpoints", 0}};
+            job.body = dump_json_safe(out);
+            job.status = 200;
         });
-        set_json_response(res, 200, dump_json_safe(out));
     });
 
-    svr.Post("/api/cache/spill", [&](const httplib::Request&, httplib::Response& res) {
-        nljson out = {{"ok", false}};
-        run_on_engine([&]() {
+    svr.Post("/api/cache/spill", [&](const httplib::Request& req, httplib::Response& res) {
+        run_on_engine(req, res, [&](EngJob& job) {
+            nljson out;
             std::string note;
             bool ok = rt.radix.spill_live_to_disk(*rt.eng, &note);
             rt.update_telemetry(tele);
@@ -390,8 +470,9 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                 {"disk_entries", rt.radix.disk_entry_count()},
                 {"disk_used_mb", (int)std::lround(rt.radix.disk_used_mb())},
             };
+            job.body = dump_json_safe(out);
+            job.status = 200;
         });
-        set_json_response(res, 200, dump_json_safe(out));
     });
 
     // Tokenizer API
@@ -448,6 +529,30 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         }
     });
 
+    auto run_failed = [&](EngJob& job, const RunResult& result) {
+        if (stop_flag.load() || job.cancelled()) return true;
+        if (result.error.empty()) return false;
+        const bool vision = result.error_code == "vision_error";
+        const bool invalid = vision || result.error_code == "context_length_exceeded";
+        reporter.record_error(vision ? "vision_error" : "runtime_error");
+        job.status = invalid ? 400 : 500;
+        job.body = run_error_json(result.error, result.error_code, invalid);
+        rt.update_telemetry(tele);
+        return true;
+    };
+
+    auto record_generation = [&](const std::string& cid, const char* path, const RunResult& r) {
+        tele.record_request(cid, path, r.n_prompt, r.n_cached, r.n_gen, r.t_prefill, r.t_gen,
+                            r.finish_reason, r.cache_mode);
+        rt.update_telemetry(tele);
+        const double gen_tps = r.t_gen > 0 ? r.n_gen / r.t_gen : 0.0;
+        const double pre_tps = r.t_prefill > 0 ? (r.n_prompt - r.n_cached) / r.t_prefill : 0.0;
+        reporter.record_generation((uint64_t)std::max(0, r.n_gen), gen_tps, pre_tps);
+        server_log("[%s] %s prompt=%d (cached=%d) gen=%d in %.2fs = %.1f tok/s | %s",
+                   cid.c_str(), r.cache_mode.c_str(), r.n_prompt, r.n_cached, r.n_gen, r.t_gen, gen_tps,
+                   Runtime::tier_summary(r.t1, r.t2, r.n_gen).c_str());
+    };
+
     // OpenAI Chat Completions
     auto handle_chat_completions = [&](const httplib::Request& req, httplib::Response& res) {
         auto creq = std::make_shared<ChatCompletionRequest>();
@@ -463,213 +568,80 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         const std::string cid = "chatcmpl-" + std::to_string(req_seq.fetch_add(1));
         const long long created = (long long)time(nullptr);
 
-        if (creq->stream) {
-            res.set_header("Cache-Control", "no-cache");
-            res.set_header("X-Accel-Buffering", "no");
-            res.set_chunked_content_provider(
-                "text/event-stream; charset=utf-8",
-                [&rt, &tele, &reporter, &stop_flag, &run_on_engine, &model_name, &sys_fp,
-                 creq, cid, created](size_t /*offset*/, httplib::DataSink& sink) -> bool {
-                    bool client_ok = true;
-                    auto write_sink = [&](const std::string& s) -> bool {
-                        if (!client_ok || s.empty()) return client_ok;
-                        if (!sink.is_writable() || !sink.write(s.data(), s.size())) {
-                            client_ok = false;
-                            return false;
-                        }
-                        return true;
-                    };
-
-                    const bool ran = run_on_engine([&]() {
-                        if (stop_flag.load() || !sink.is_writable()) {
-                            client_ok = false;
-                            return;
-                        }
-                        rt.enforce_resource_guardrails();
-                        ActiveReqGuard active_guard(tele, cid);
-                        OutputParser parser(rt.tok);
-                        if (stop_flag.load() || !sink.is_writable()) {
-                            client_ok = false;
-                            return;
-                        }
-
-                        SseDeltaFormatter fmt(cid, created, model_name, sys_fp);
-                        write_sink(fmt.format_opening_chunk());
-
-                        PrefillHooks hooks;
-                        init_streaming_prefill_hooks(hooks, sink, stop_flag, client_ok);
-
-                        std::string acc_content;
-                        StopFilter stop_filter(creq->stops);
-                        auto res_run = rt.run_chat_completion(
-                            creq->msgs, creq->effort, creq->tools_json, creq->sp, creq->max_new, &tele,
-                            [&](int tid) -> bool {
-                                std::vector<OutputParser::Delta> deltas;
-                                bool cont = parser.feed(tid, &deltas);
-                                std::vector<OutputParser::Delta> safe_deltas;
-                                safe_deltas.reserve(deltas.size());
-                                for (auto& d : deltas) {
-                                    if (d.channel == OutputParser::CONTENT && !creq->stops.empty()) {
-                                        std::string safe = stop_filter.push(d.text);
-                                        if (!safe.empty()) {
-                                            acc_content += safe;
-                                            d.text = std::move(safe);
-                                            safe_deltas.push_back(std::move(d));
-                                        }
-                                        if (stop_filter.hit) break;
-                                    } else {
-                                        if (d.channel == OutputParser::CONTENT) acc_content += d.text;
-                                        safe_deltas.push_back(std::move(d));
-                                    }
-                                }
-                                write_sink(fmt.format_deltas(safe_deltas, false));
-                                if (!client_ok || stop_filter.hit) return false;
-                                return cont;
-                            },
-                            hooks.progress, hooks.cancelled);
-
-                        std::vector<OutputParser::Delta> tail;
-                        parser.finish(&tail);
-                        std::vector<OutputParser::Delta> safe_tail;
-                        for (auto& d : tail) {
-                            if (d.channel == OutputParser::CONTENT && !creq->stops.empty()) {
-                                std::string safe = stop_filter.push(d.text);
-                                if (!safe.empty()) {
-                                    acc_content += safe;
-                                    d.text = std::move(safe);
-                                    safe_tail.push_back(std::move(d));
-                                }
-                            } else {
-                                if (d.channel == OutputParser::CONTENT) acc_content += d.text;
-                                safe_tail.push_back(std::move(d));
-                            }
-                        }
-                        if (!creq->stops.empty()) {
-                            std::string rem = stop_filter.flush();
-                            if (!rem.empty()) {
-                                acc_content += rem;
-                                OutputParser::Delta fd;
-                                fd.channel = OutputParser::CONTENT;
-                                fd.text = std::move(rem);
-                                safe_tail.push_back(std::move(fd));
-                            }
-                        }
-                        write_sink(fmt.format_deltas(safe_tail, /*flush_final=*/true));
-
-                        auto parsed = parser.result();
-                        if (!creq->stops.empty()) parsed.content = acc_content;
-                        const std::string fr = !parsed.tool_calls.empty()
-                                                   ? "tool_calls"
-                                                   : (stop_filter.hit ? "stop" : res_run.finish_reason);
-                        res_run.finish_reason = fr;
-
-                        if (client_ok) {
-                            rt.radix.record_turn(*rt.eng, creq->msgs, creq->effort, creq->tools_json,
-                                                 parsed.content, parsed.reasoning, parsed.tool_calls,
-                                                 res_run.hit_eos, (size_t)res_run.n_prompt);
-                            write_sink(fmt.format_finish_chunks(
-                                fr, creq->include_usage, res_run.n_prompt, res_run.n_gen, res_run.n_cached));
-                        }
-
-                        tele.record_request(cid, "/v1/chat/completions", res_run.n_prompt, res_run.n_cached,
-                                            res_run.n_gen, res_run.t_prefill, res_run.t_gen,
-                                            res_run.finish_reason, res_run.cache_mode);
-                        rt.update_telemetry(tele);
-
-                        const double gen_tps = res_run.t_gen > 0 ? res_run.n_gen / res_run.t_gen : 0.0;
-                        const double pre_tps = res_run.t_prefill > 0 ? (res_run.n_prompt - res_run.n_cached) / res_run.t_prefill : 0.0;
-                        reporter.record_generation((uint64_t)std::max(0, res_run.n_gen), gen_tps, pre_tps);
-                        server_log("[%s] %s prompt=%d (cached=%d) gen=%d in %.2fs = %.1f tok/s | %s",
-                                   cid.c_str(), res_run.cache_mode.c_str(), res_run.n_prompt, res_run.n_cached,
-                                   res_run.n_gen, res_run.t_gen, gen_tps,
-                                   Runtime::tier_summary(res_run.t1, res_run.t2, res_run.n_gen).c_str());
-                    });
-
-                    if (!ran || !client_ok) return false;
-                    sink.done();
-                    return true;
-                });
-            return;
-        }
-
-        // Non-streaming /v1/chat/completions
-        std::string resp_body;
-        const bool ran = run_on_engine([&]() {
-            if (stop_flag.load()) return;
+        creq->max_new = std::min(creq->max_new, rt.eo.max_ctx);
+        run_on_engine(req, res, [&, creq, cid, created](EngJob& job) {
+            if (stop_flag.load() || job.cancelled()) return;
             rt.enforce_resource_guardrails();
             ActiveReqGuard active_guard(tele, cid);
             OutputParser parser(rt.tok);
-
-            PrefillHooks hooks;
-            init_nonstream_prefill_hooks(hooks, stop_flag);
-
+            SseDeltaFormatter fmt(cid, created, model_name, sys_fp);
+            PrefillHooks hooks(job, stop_flag, creq->stream);
             std::string acc_content;
             StopFilter stop_filter(creq->stops);
-            auto res_run = rt.run_chat_completion(
-                creq->msgs, creq->effort, creq->tools_json, creq->sp, creq->max_new, &tele,
-                [&](int tid) -> bool {
-                    std::vector<OutputParser::Delta> deltas;
-                    bool cont = parser.feed(tid, &deltas);
+            bool opened = false;
+            auto emit = [&](std::vector<OutputParser::Delta>& deltas, bool final) {
+                if (!creq->stops.empty()) {
                     for (auto& d : deltas) {
-                        if (d.channel == OutputParser::CONTENT) {
-                            if (!creq->stops.empty()) {
-                                acc_content += stop_filter.push(d.text);
-                                if (stop_filter.hit) break;
-                            } else {
-                                acc_content += d.text;
-                            }
+                        if (d.channel != OutputParser::CONTENT) continue;
+                        d.text = stop_filter.hit ? std::string{} : stop_filter.push(d.text);
+                        acc_content += d.text;
+                    }
+                    if (final) {
+                        std::string rem = stop_filter.flush();
+                        if (!rem.empty()) {
+                            acc_content += rem;
+                            OutputParser::Delta d;
+                            d.channel = OutputParser::CONTENT;
+                            d.text = std::move(rem);
+                            deltas.push_back(std::move(d));
                         }
                     }
-                    if (stop_flag.load() || stop_filter.hit) return false;
-                    return cont;
+                }
+                if (creq->stream) {
+                    if (!opened) {
+                        job.write(fmt.format_opening_chunk());
+                        opened = true;
+                    }
+                    job.write(fmt.format_deltas(deltas, final));
+                }
+            };
+
+            auto result = rt.run_chat_completion(
+                creq->msgs, creq->effort, creq->tools_json, creq->sp, creq->max_new, &tele,
+                [&](int tid) {
+                    if (stop_flag.load() || job.cancelled()) return false;
+                    std::vector<OutputParser::Delta> deltas;
+                    const bool cont = parser.feed(tid, &deltas);
+                    emit(deltas, false);
+                    return cont && !stop_filter.hit;
                 },
                 hooks.progress, hooks.cancelled);
+            if (run_failed(job, result)) return;
 
             std::vector<OutputParser::Delta> tail;
             parser.finish(&tail);
-            for (auto& d : tail) {
-                if (d.channel == OutputParser::CONTENT) {
-                    acc_content += creq->stops.empty() ? d.text : stop_filter.push(d.text);
-                }
-            }
-            if (!creq->stops.empty()) acc_content += stop_filter.flush();
-
+            emit(tail, true);
+            if (job.cancelled()) return;
             auto parsed = parser.result();
             if (!creq->stops.empty()) parsed.content = acc_content;
-            const std::string fr = !parsed.tool_calls.empty()
-                                       ? "tool_calls"
-                                       : (stop_filter.hit ? "stop" : res_run.finish_reason);
-            res_run.finish_reason = fr;
-
-            if (!stop_flag.load()) {
-                rt.radix.record_turn(*rt.eng, creq->msgs, creq->effort, creq->tools_json,
-                                     parsed.content, parsed.reasoning, parsed.tool_calls,
-                                     res_run.hit_eos, (size_t)res_run.n_prompt);
+            if (result.finish_reason != "length") {
+                if (!parsed.tool_calls.empty()) result.finish_reason = "tool_calls";
+                else if (stop_filter.hit) result.finish_reason = "stop";
             }
-
-            resp_body = dump_json_safe(make_chat_completion_json(
-                cid, created, model_name, sys_fp, parsed, fr,
-                res_run.n_prompt, res_run.n_gen, res_run.n_cached));
-
-            tele.record_request(cid, "/v1/chat/completions", res_run.n_prompt, res_run.n_cached,
-                                res_run.n_gen, res_run.t_prefill, res_run.t_gen,
-                                res_run.finish_reason, res_run.cache_mode);
-            rt.update_telemetry(tele);
-
-            const double gen_tps = res_run.t_gen > 0 ? res_run.n_gen / res_run.t_gen : 0.0;
-            const double pre_tps = res_run.t_prefill > 0 ? (res_run.n_prompt - res_run.n_cached) / res_run.t_prefill : 0.0;
-            reporter.record_generation((uint64_t)std::max(0, res_run.n_gen), gen_tps, pre_tps);
-            server_log("[%s] %s prompt=%d (cached=%d) gen=%d in %.2fs = %.1f tok/s | %s",
-                       cid.c_str(), res_run.cache_mode.c_str(), res_run.n_prompt, res_run.n_cached,
-                       res_run.n_gen, res_run.t_gen, gen_tps,
-                       Runtime::tier_summary(res_run.t1, res_run.t2, res_run.n_gen).c_str());
+            rt.radix.record_turn(*rt.eng, creq->msgs, creq->effort, creq->tools_json,
+                                 parsed.content, parsed.reasoning, parsed.tool_calls,
+                                 result.hit_eos, result.pre_gen_pos, result.pre_gen_last_tok);
+            job.status = 200;
+            if (creq->stream) {
+                job.body = fmt.format_finish_chunks(result.finish_reason, creq->include_usage,
+                                                    result.n_prompt, result.n_gen, result.n_cached);
+            } else {
+                job.body = dump_json_safe(make_chat_completion_json(
+                    cid, created, model_name, sys_fp, parsed, result.finish_reason,
+                    result.n_prompt, result.n_gen, result.n_cached));
+            }
+            record_generation(cid, "/v1/chat/completions", result);
         });
-
-        if (!ran || resp_body.empty()) {
-            set_json_response(res, 503, make_error_json("server shutting down", "server_error"));
-            return;
-        }
-        set_json_response(res, 200, resp_body);
     };
     svr.Post("/v1/chat/completions", handle_chat_completions);
     svr.Post("/chat/completions", handle_chat_completions);
@@ -693,121 +665,30 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         const std::string cid = "cmpl-" + std::to_string(req_seq.fetch_add(1));
         const long long created = (long long)time(nullptr);
 
-        if (treq->stream) {
-            res.set_header("Cache-Control", "no-cache");
-            res.set_header("X-Accel-Buffering", "no");
-            res.set_chunked_content_provider(
-                "text/event-stream; charset=utf-8",
-                [&rt, &tele, &reporter, &stop_flag, &run_on_engine, &model_name, &sys_fp,
-                 treq, ids, cid, created](size_t /*offset*/, httplib::DataSink& sink) -> bool {
-                    bool client_ok = true;
-                    auto write_sink = [&](const std::string& s) -> bool {
-                        if (!client_ok || s.empty()) return client_ok;
-                        if (!sink.is_writable() || !sink.write(s.data(), s.size())) {
-                            client_ok = false;
-                            return false;
-                        }
-                        return true;
-                    };
-
-                    const bool ran = run_on_engine([&]() {
-                        if (stop_flag.load() || !sink.is_writable()) {
-                            client_ok = false;
-                            return;
-                        }
-                        rt.enforce_resource_guardrails();
-                        ActiveReqGuard active_guard(tele, cid);
-
-                        std::string raw_pending;
-                        std::string acc_text;
-                        StopFilter stop_filter(treq->stops);
-                        auto emit_piece = [&](const std::string& safe) {
-                            if (safe.empty()) return;
-                            acc_text += safe;
-                            if (client_ok) {
-                                write_sink(format_sse_data(make_text_completion_chunk_json(
-                                    cid, created, model_name, sys_fp, safe, nullptr)));
-                            }
-                        };
-                        auto emit_valid_utf8 = [&](bool flush_all) {
-                            std::string piece;
-                            size_t i = 0;
-                            while (i < raw_pending.size()) {
-                                u32 cp = 0;
-                                int len = 0;
-                                Utf8 st = utf8_next((const u8*)raw_pending.data() + i, raw_pending.size() - i, &cp, &len);
-                                if (st == Utf8::INCOMPLETE && !flush_all) break;
-                                if (st == Utf8::OK) {
-                                    piece.append(raw_pending, i, (size_t)len);
-                                    i += (size_t)len;
-                                } else {
-                                    utf8_append(piece, 0xFFFDu);
-                                    i += (size_t)(len > 0 ? len : 1);
-                                }
-                            }
-                            raw_pending.erase(0, i);
-                            if (!piece.empty()) emit_piece(treq->stops.empty() ? piece : stop_filter.push(piece));
-                            if (flush_all && !treq->stops.empty()) emit_piece(stop_filter.flush());
-                        };
-
-                        PrefillHooks hooks;
-                        init_streaming_prefill_hooks(hooks, sink, stop_flag, client_ok);
-
-                        auto res_run = rt.run_completion(
-                            *ids, treq->sp, treq->max_new, true,
-                            [&](int tid) -> bool {
-                                if (tid == rt.eos_id || rt.tok.is_special(tid)) return tid != rt.eos_id;
-                                raw_pending += rt.tok.token_bytes(tid);
-                                emit_valid_utf8(false);
-                                return client_ok && !stop_filter.hit;
-                            },
-                            &tele, hooks.progress, hooks.cancelled);
-                        emit_valid_utf8(true);
-                        if (stop_filter.hit) res_run.finish_reason = "stop";
-
-                        if (client_ok) {
-                            std::string end_ev = format_sse_data(make_text_completion_chunk_json(
-                                cid, created, model_name, sys_fp, "", &res_run.finish_reason));
-                            if (treq->include_usage) {
-                                end_ev += format_sse_data(make_text_completion_usage_chunk_json(
-                                    cid, created, model_name, sys_fp,
-                                    res_run.n_prompt, res_run.n_gen, res_run.n_cached));
-                            }
-                            end_ev += "data: [DONE]\n\n";
-                            write_sink(end_ev);
-                        }
-
-                        tele.record_request(cid, "/v1/completions", res_run.n_prompt, res_run.n_cached,
-                                            res_run.n_gen, res_run.t_prefill, res_run.t_gen,
-                                            res_run.finish_reason, res_run.cache_mode);
-                        rt.update_telemetry(tele);
-
-                        const double gen_tps = res_run.t_gen > 0 ? res_run.n_gen / res_run.t_gen : 0.0;
-                        const double pre_tps = res_run.t_prefill > 0 ? (res_run.n_prompt - res_run.n_cached) / res_run.t_prefill : 0.0;
-                        reporter.record_generation((uint64_t)std::max(0, res_run.n_gen), gen_tps, pre_tps);
-                        server_log("[%s] %s prompt=%d (cached=%d) gen=%d in %.2fs = %.1f tok/s | %s",
-                                   cid.c_str(), res_run.cache_mode.c_str(), res_run.n_prompt, res_run.n_cached,
-                                   res_run.n_gen, res_run.t_gen, gen_tps,
-                                   Runtime::tier_summary(res_run.t1, res_run.t2, res_run.n_gen).c_str());
-                    });
-
-                    if (!ran || !client_ok) return false;
-                    sink.done();
-                    return true;
-                });
+        if (ids->size() >= (size_t)rt.eo.max_ctx) {
+            const std::string msg = "prompt length (" + std::to_string(ids->size()) +
+                " tokens) exceeds max_context_length (" + std::to_string(rt.eo.max_ctx) + ")";
+            set_json_response(res, 400, run_error_json(msg, "context_length_exceeded", true));
             return;
         }
-
-        // Non-streaming /v1/completions
-        std::string resp_body;
-        const bool ran = run_on_engine([&]() {
-            if (stop_flag.load()) return;
+        treq->max_new = std::min(treq->max_new, rt.eo.max_ctx);
+        run_on_engine(req, res, [&, treq, ids, cid, created](EngJob& job) {
+            if (stop_flag.load() || job.cancelled()) return;
             rt.enforce_resource_guardrails();
             ActiveReqGuard active_guard(tele, cid);
-
+            PrefillHooks hooks(job, stop_flag, treq->stream);
             std::string raw_pending;
             std::string acc_text;
             StopFilter stop_filter(treq->stops);
+            auto emit_piece = [&](const std::string& safe) {
+                if (safe.empty()) return;
+                if (treq->stream) {
+                    job.write(format_sse_data(make_text_completion_chunk_json(
+                        cid, created, model_name, sys_fp, safe, nullptr)));
+                } else {
+                    acc_text += safe;
+                }
+            };
             auto emit_valid_utf8 = [&](bool flush_all) {
                 std::string piece;
                 size_t i = 0;
@@ -825,48 +706,40 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
                     }
                 }
                 raw_pending.erase(0, i);
-                if (!piece.empty()) acc_text += treq->stops.empty() ? piece : stop_filter.push(piece);
-                if (flush_all && !treq->stops.empty()) acc_text += stop_filter.flush();
+                if (!piece.empty()) emit_piece(treq->stops.empty() ? piece : stop_filter.push(piece));
+                if (flush_all && !treq->stops.empty()) emit_piece(stop_filter.flush());
             };
 
-            PrefillHooks hooks;
-            init_nonstream_prefill_hooks(hooks, stop_flag);
-
-            auto res_run = rt.run_completion(
+            auto result = rt.run_completion(
                 *ids, treq->sp, treq->max_new, true,
-                [&](int tid) -> bool {
+                [&](int tid) {
+                    if (stop_flag.load() || job.cancelled()) return false;
                     if (tid == rt.eos_id || rt.tok.is_special(tid)) return tid != rt.eos_id;
                     raw_pending += rt.tok.token_bytes(tid);
                     emit_valid_utf8(false);
-                    return !stop_flag.load() && !stop_filter.hit;
+                    return !stop_filter.hit;
                 },
                 &tele, hooks.progress, hooks.cancelled);
+            if (run_failed(job, result)) return;
             emit_valid_utf8(true);
-            if (stop_filter.hit) res_run.finish_reason = "stop";
+            if (stop_filter.hit && result.finish_reason != "length") result.finish_reason = "stop";
 
-            resp_body = dump_json_safe(make_text_completion_json(
-                cid, created, model_name, sys_fp, acc_text, res_run.finish_reason,
-                res_run.n_prompt, res_run.n_gen, res_run.n_cached));
-
-            tele.record_request(cid, "/v1/completions", res_run.n_prompt, res_run.n_cached,
-                                res_run.n_gen, res_run.t_prefill, res_run.t_gen,
-                                res_run.finish_reason, res_run.cache_mode);
-            rt.update_telemetry(tele);
-
-            const double gen_tps = res_run.t_gen > 0 ? res_run.n_gen / res_run.t_gen : 0.0;
-            const double pre_tps = res_run.t_prefill > 0 ? (res_run.n_prompt - res_run.n_cached) / res_run.t_prefill : 0.0;
-            reporter.record_generation((uint64_t)std::max(0, res_run.n_gen), gen_tps, pre_tps);
-            server_log("[%s] %s prompt=%d (cached=%d) gen=%d in %.2fs = %.1f tok/s | %s",
-                       cid.c_str(), res_run.cache_mode.c_str(), res_run.n_prompt, res_run.n_cached,
-                       res_run.n_gen, res_run.t_gen, gen_tps,
-                       Runtime::tier_summary(res_run.t1, res_run.t2, res_run.n_gen).c_str());
+            job.status = 200;
+            if (treq->stream) {
+                job.write(format_sse_data(make_text_completion_chunk_json(
+                    cid, created, model_name, sys_fp, "", &result.finish_reason)));
+                if (treq->include_usage) {
+                    job.body = format_sse_data(make_text_completion_usage_chunk_json(
+                        cid, created, model_name, sys_fp, result.n_prompt, result.n_gen, result.n_cached));
+                }
+                job.body += "data: [DONE]\n\n";
+            } else {
+                job.body = dump_json_safe(make_text_completion_json(
+                    cid, created, model_name, sys_fp, acc_text, result.finish_reason,
+                    result.n_prompt, result.n_gen, result.n_cached));
+            }
+            record_generation(cid, "/v1/completions", result);
         });
-
-        if (!ran || resp_body.empty()) {
-            set_json_response(res, 503, make_error_json("server shutting down", "server_error"));
-            return;
-        }
-        set_json_response(res, 200, resp_body);
     };
     svr.Post("/v1/completions", handle_text_completions);
     svr.Post("/completions", handle_text_completions);
@@ -890,10 +763,11 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     auto last_active_ts = std::chrono::steady_clock::now();
     bool idle_spilled = false;
     while (!stop_flag.load()) {
-        EngJob* job = nullptr;
+        std::shared_ptr<EngJob> job;
         {
             std::unique_lock<std::mutex> lk(eng_q_mu);
             eng_q_cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return !eng_q.empty() || stop_flag.load(); });
+            if (stop_flag.load()) break;
             if (!eng_q.empty()) {
                 job = eng_q.front();
                 eng_q.pop_front();
@@ -902,19 +776,15 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
         }
         if (job) {
             try {
-                job->fn();
-            } catch (const std::exception& ex) {
-                server_log("engine job caught exception: %s", ex.what());
-                reporter.record_error("runtime_error");
+                job->fn(*job);
             } catch (...) {
-                server_log("engine job caught unknown exception");
-                reporter.record_error("runtime_error");
+                job->exception = std::current_exception();
+                if (job->streaming) {
+                    server_log("engine job failed during streaming");
+                    reporter.record_error("runtime_error");
+                }
             }
-            {
-                std::lock_guard<std::mutex> lk(job->mu);
-                job->done = true;
-                job->cv.notify_one();
-            }
+            job->finish();
             last_active_ts = std::chrono::steady_clock::now();
             idle_spilled = false;
         } else if (!idle_spilled && rt.radix.opts.disk_spillover) {
@@ -936,16 +806,9 @@ int run_http_server(Runtime& rt, const NimbleConfig& cfg, const std::string& roo
     // Deadlock-free shutdown: unblock any HTTP workers waiting on eng_q BEFORE stopping httplib::Server
     {
         std::lock_guard<std::mutex> lk(eng_q_mu);
-        eng_stopped = true;
-        while (!eng_q.empty()) {
-            EngJob* job = eng_q.front();
-            eng_q.pop_front();
-            {
-                std::lock_guard<std::mutex> jlk(job->mu);
-                job->done = true;
-                job->cv.notify_one();
-            }
-        }
+        for (const auto& job : eng_q) job->finish();
+        eng_q.clear();
+        tele.queued_count.store(0);
     }
     svr.stop();
     if (listen_thr.joinable()) listen_thr.join();

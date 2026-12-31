@@ -270,7 +270,7 @@ f32 softmax_inplace_f32(f32* scores, int n, f32 max_val) {
     f32 sum = _mm512_reduce_add_ps(vsum);
     for (; i < n; i++) {
         const f32 d = scores[i] - max_val;
-        const f32 e = (d > -18.0f) ? __builtin_expf(d) : 0.0f;
+        const f32 e = (d > -18.0f) ? std::exp(d) : 0.0f;
         scores[i] = e;
         sum += e;
     }

@@ -24,7 +24,7 @@ void alt_hint_next(const u8* rec, int u);
 
 namespace {
 
-#define CX_INLINE inline __attribute__((always_inline))
+#define CX_INLINE NC_FORCE_INLINE
 
 CX_INLINE u64 rd64(const u8* p) { u64 v; memcpy(&v, p, 8); return v; }
 CX_INLINE u32 rd32(const u8* p) { u32 v; memcpy(&v, p, 4); return v; }
@@ -39,14 +39,14 @@ alignas(16) const u8 CODE_U8[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 
 
 // ---- the integer dot product: four lines of u8 [0, 24] x s8, then the sum of the low-nibble and high-nibble halves
 CX_INLINE __m256i dot_step(__m256i acc, __m256i u, __m256i s) {
-#if defined(__AVXVNNI__)
+#if defined(NC_USE_AVXVNNI)
     return _mm256_dpbusd_avx_epi32(acc, u, s);
 #else
     return _mm256_add_epi16(acc, _mm256_maddubs_epi16(u, s));     // |sum of 4 steps| <= 4 * 2 * 24 * 128 = 24576: no saturation
 #endif
 }
 CX_INLINE __m256i dot_sum(__m256i l, __m256i h) {
-#if defined(__AVXVNNI__)
+#if defined(NC_USE_AVXVNNI)
     return _mm256_add_epi32(l, h);
 #else
     const __m256i one = _mm256_set1_epi16(1);

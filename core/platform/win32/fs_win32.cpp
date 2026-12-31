@@ -29,6 +29,14 @@ std::wstring u8_to_w(const std::string& s) {
     return w;
 }
 
+std::wstring u8_to_w_path(const std::string& s) {
+    std::wstring w = u8_to_w(s);
+    for (wchar_t& c : w) {
+        if (c == L'/') c = L'\\';
+    }
+    return w;
+}
+
 std::string w_to_u8(const wchar_t* w, int len = -1) {
     if (!w) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr);
@@ -155,11 +163,11 @@ std::string current_dir() {
 }
 
 bool set_current_dir(const std::string& path) {
-    return SetCurrentDirectoryW(u8_to_w(path).c_str()) != 0;
+    return SetCurrentDirectoryW(u8_to_w_path(path).c_str()) != 0;
 }
 
 std::string full_path(const std::string& path) {
-    std::wstring w = u8_to_w(path);
+    std::wstring w = u8_to_w_path(path);
     DWORD need = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
     if (need == 0) return path;
     std::wstring out(need, L'\0');
@@ -208,30 +216,30 @@ std::vector<std::string> process_args() {
 }
 
 bool path_exists(const std::string& path) {
-    return GetFileAttributesW(u8_to_w(path).c_str()) != INVALID_FILE_ATTRIBUTES;
+    return GetFileAttributesW(u8_to_w_path(path).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 bool is_directory(const std::string& path) {
-    DWORD a = GetFileAttributesW(u8_to_w(path).c_str());
+    DWORD a = GetFileAttributesW(u8_to_w_path(path).c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
 bool is_regular_file(const std::string& path) {
-    DWORD a = GetFileAttributesW(u8_to_w(path).c_str());
+    DWORD a = GetFileAttributesW(u8_to_w_path(path).c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 bool create_directory(const std::string& path) {
-    if (CreateDirectoryW(u8_to_w(path).c_str(), nullptr)) return true;
+    if (CreateDirectoryW(u8_to_w_path(path).c_str(), nullptr)) return true;
     return GetLastError() == ERROR_ALREADY_EXISTS && is_directory(path);
 }
 
 bool remove_file(const std::string& path) {
-    return DeleteFileW(u8_to_w(path).c_str()) != 0;
+    return DeleteFileW(u8_to_w_path(path).c_str()) != 0;
 }
 
 bool replace_file(const std::string& src, const std::string& dst, uint32_t* sys_err) {
-    BOOL ok = MoveFileExW(u8_to_w(src).c_str(), u8_to_w(dst).c_str(),
+    BOOL ok = MoveFileExW(u8_to_w_path(src).c_str(), u8_to_w_path(dst).c_str(),
                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (sys_err) *sys_err = ok ? 0u : static_cast<uint32_t>(GetLastError());
     return ok != 0;
@@ -240,7 +248,7 @@ bool replace_file(const std::string& src, const std::string& dst, uint32_t* sys_
 bool disk_free_bytes(const std::string& dir, uint64_t* avail_bytes) {
     if (!avail_bytes) return false;
     ULARGE_INTEGER avail{};
-    if (!GetDiskFreeSpaceExW(u8_to_w(dir.empty() ? "." : dir).c_str(), &avail, nullptr, nullptr)) {
+    if (!GetDiskFreeSpaceExW(u8_to_w_path(dir.empty() ? "." : dir).c_str(), &avail, nullptr, nullptr)) {
         return false;
     }
     *avail_bytes = avail.QuadPart;
@@ -253,7 +261,7 @@ std::vector<DirEntry> list_dir(const std::string& dir, const std::string& glob_p
     if (!pat.empty() && pat.back() != '/' && pat.back() != '\\') pat.push_back('\\');
     pat += glob_pattern.empty() ? "*" : glob_pattern;
     WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(u8_to_w(pat).c_str(), &fd);
+    HANDLE h = FindFirstFileW(u8_to_w_path(pat).c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return out;
     do {
         std::string nm = w_to_u8(fd.cFileName);
@@ -270,7 +278,7 @@ std::vector<DirEntry> list_dir(const std::string& dir, const std::string& glob_p
 }
 
 FILE* fopen_utf8(const std::string& path, const char* mode) {
-    return _wfopen(u8_to_w(path).c_str(), u8_to_w(mode ? mode : "rb").c_str());
+    return _wfopen(u8_to_w_path(path).c_str(), u8_to_w(mode ? mode : "rb").c_str());
 }
 
 int fseek64(FILE* f, int64_t off, int origin) {

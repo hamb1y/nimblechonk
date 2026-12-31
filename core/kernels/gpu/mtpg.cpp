@@ -1,5 +1,6 @@
 // mtpg.cpp - see mtpg.h
 #include "mtpg.h"
+#include <algorithm>
 
 namespace nc::gpu {
 namespace {
@@ -32,12 +33,12 @@ __device__ __forceinline__ void norm_to(const float* x, const float* g, float* y
     const float r = inv_rms(v, red);
     EACH y[c] = v[i] * r * g[c];
 }
-extern "C" __global__ void mg_in(const float* e, const float* h, const float* ge, const float* gh, float* zn) {
+extern "C" __global__ void __launch_bounds__(BT) mg_in(const float* e, const float* h, const float* ge, const float* gh, float* zn) {
     __shared__ float red[32];
     const int b = blockIdx.x >> 1, s = blockIdx.x & 1;
     norm_to((s ? h : e) + (size_t)b * H, s ? gh : ge, zn + (size_t)(2 * b + s) * H, red);
 }
-extern "C" __global__ void mg_split(const float* x, const float* ga, const float* gs, float* a, float* sn) {
+extern "C" __global__ void __launch_bounds__(BT) mg_split(const float* x, const float* ga, const float* gs, float* a, float* sn) {
     __shared__ float red[32];
     const int b = blockIdx.x;
     const bool two = sn && b + 1 == gridDim.x;
@@ -46,14 +47,14 @@ extern "C" __global__ void mg_split(const float* x, const float* ga, const float
     const float r = inv_rms(v, red);
     EACH { a[(size_t)b * H + c] = v[i] * r * ga[c]; if (two) sn[c] = v[i] * r * gs[c]; }
 }
-extern "C" __global__ void mg_addn(const float* x, const float* a, const float* g, float* rr, float* f) {
+extern "C" __global__ void __launch_bounds__(BT) mg_addn(const float* x, const float* a, const float* g, float* rr, float* f) {
     __shared__ float red[32];
     float v[NV];
     EACH rr[c] = v[i] = x[c] + a[c];
     const float r = inv_rms(v, red);
     EACH f[c] = v[i] * r * g[c];
 }
-extern "C" __global__ void mg_out(const float* routed, const float* shared, const float* rr, const float* g, float* m) {
+extern "C" __global__ void __launch_bounds__(BT) mg_out(const float* routed, const float* shared, const float* rr, const float* g, float* m) {
     __shared__ float red[32];
     float v[NV];
     EACH v[i] = (routed[c] + shared[c]) + rr[c];
@@ -63,29 +64,32 @@ extern "C" __global__ void mg_out(const float* routed, const float* shared, cons
 // The embedding of a token that is not known yet when the draft is queued: thread 0 polls the host-mapped doorbell until it holds
 // `want` or limit_ns have passed (the loop of small.cpp's moeg), publishes the outcome (res = 2 want, + 1: given up); then the
 // embedding is read with system-scope loads, ordered after the acquire by the barrier.
-__device__ __forceinline__ u64 gtime() { u64 t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
-extern "C" __global__ void mg_gate(const float* src, float* dst, const u32* bell, u32 want, u64 limit_ns, int sleep_ns, u32* res) {
+#ifndef NC_HIP
+__device__ __forceinline__ u64 nc_time_ns() { u64 t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+__device__ __forceinline__ u32 nc_load_acquire(const u32* p) { u32 v; asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ float nc_load_relaxed(const float* p) { float v; asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory"); return v; }
+__device__ __forceinline__ void nc_store_relaxed(u32* p, u32 v) { asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory"); }
+#endif
+extern "C" __global__ void __launch_bounds__(BT) mg_gate(const float* src, float* dst, const u32* bell, u32 want, u64 limit_ns, int sleep_ns, u32* res) {
     __shared__ u32 ok;
     if (threadIdx.x == 0) {
-        const u64 t0 = gtime();
+        const u64 t0 = nc_time_ns();
         u32 r = 0;
         for (;;) {
-            u32 v;
-            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(bell) : "memory");
-            if (v == want) { r = 1; break; }
-            if (gtime() - t0 >= limit_ns) break;
+            if (nc_load_acquire(bell) == want) { r = 1; break; }
+            if (nc_time_ns() - t0 >= limit_ns) break;
             if (sleep_ns > 0) __nanosleep((u32)sleep_ns);
         }
-        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" :: "l"(res), "r"(2u * want + (r ? 0u : 1u)) : "memory");
+        nc_store_relaxed(res, 2u * want + (r ? 0u : 1u));
         ok = r;
     }
     __syncthreads();
     if (!ok) return;                 // dst keeps an older embedding: the host drops the draft
-    EACH { float v; asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(src + c) : "memory"); dst[c] = v; }
+    EACH dst[c] = nc_load_relaxed(src + c);
 }
 // one block of round32(E) threads: every thread counts the experts before its own
 struct List { u64 rec[MAXP]; float w[MAXP]; int start[MAXB + 1]; int total; };
-extern "C" __global__ void mg_route(const float* lg, const float* rbias, const u64* rec, List* out) {
+extern "C" __global__ void __launch_bounds__((E + 31) / 32 * 32) mg_route(const float* lg, const float* rbias, const u64* rec, List* out) {
     __shared__ float key[E];
     __shared__ float ks[K];
     __shared__ int ki[K];

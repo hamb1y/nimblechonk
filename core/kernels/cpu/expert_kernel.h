@@ -34,6 +34,11 @@
 //                        a block with no active column is skipped including its scales.
 // ------------------------------------------------------------------------------------------------------------
 #pragma once
+#ifdef _MSC_VER
+#define NC_FORCE_INLINE __forceinline
+#else
+#define NC_FORCE_INLINE inline __attribute__((always_inline))
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -131,9 +136,9 @@ inline __m512 act_ps(__m512 z) {
     return _mm512_mul_ps(c, c);
 }
 #endif
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 // act_ps with 8 lanes, the same bits. Never out of line: translation units for different instruction sets include this.
-static inline __attribute__((always_inline)) __m256 act_ps_avx2(__m256 z) {
+static NC_FORCE_INLINE __m256 act_ps_avx2(__m256 z) {
     const __m256 zero = _mm256_setzero_ps();
     // MAXPS returns its second operand when the first is NaN or (-0, +0): max(NaN, 0) = +0, max(-0, +0) = +0.
     const __m256 zz = _mm256_max_ps(z, zero);

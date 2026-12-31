@@ -14,6 +14,7 @@
 #include "api/http_server.h"
 #include "config/yaml_config.h"
 #include "kernels/gpu/arch_dispatch.h"
+#include "kernels/gpu/nvrtc_target.h"
 #include "kernels/gpu/attn.h"
 #include "kernels/gpu/cuda.h"
 #include "radix/radix_cache.h"
@@ -301,6 +302,15 @@ int main(int argc, char** argv) {
         // Zero sink edge case
         test_attn_compact(true,  200, 0, 128, "FP8 zero-sink");
     }
+    check(gpu::select_nvrtc_target(120, 128, {80, 90, 120}) == "compute_120a", "NVRTC exact RTX target");
+    check(gpu::select_nvrtc_target(121, 128, {80, 90, 120}) == "compute_120", "older NVRTC emits portable PTX");
+    check(gpu::select_nvrtc_target(89, 130, {90, 120, 86}) == "compute_86", "NVRTC never exceeds device capability");
+    check(gpu::select_nvrtc_target(86, 110, {70, 75}).empty(), "NVRTC minimum capability enforced");
+    NimbleConfig old;
+    std::string err;
+    check(parse_yaml_config("tiering:\n  expfile: auto\ndflash2:\n  enabled: false\n  verify_k: 4\n", old, &err),
+          "old installer defaults still load");
+    check(!parse_yaml_config("dflash2:\n  enabled: true\n", old, &err), "active legacy drafter needs explicit migration");
     test_yaml_config();
     test_handling_and_radix_helpers();
 

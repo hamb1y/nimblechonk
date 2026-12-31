@@ -1,4 +1,6 @@
-// cuda.h — minimal CUDA access for the engine, with no CUDA toolkit installed:
+// cuda.h — GPU access for the engine. NC_HIP uses ROCm's HIP runtime and HIPRTC on gfx1030/gfx11/gfx12 wave32;
+// the NVRTC path argument is ignored and set_kernel_cache configures the COMGR cache instead.
+// The default CUDA backend needs no installed CUDA toolkit:
 //   * the driver API is loaded dynamically from nvcuda.dll (ships with the NVIDIA driver),
 //   * kernels are CUDA C++ source strings compiled at run time by NVRTC (nvrtc64_*.dll) for the device's arch.
 // One process-wide context on device 0. All launches go to the default stream and are ASYNCHRONOUS:
@@ -40,6 +42,12 @@ inline std::string arch_error(const char* name, int major, int minor) {
                 "RTX A series, A100, or newer). A newer driver does not help", name, major, minor);
 }
 int arch();                       // compute capability of the card, major * 10 + minor (12 x 10 = 120 for sm_120)
+#ifdef NC_HIP
+int hip_occupancy(Fn f, int threads, size_t shared);
+int hip_function_attr(Fn f, int attr);
+int hip_regs_per_block();
+int hip_threads_per_cu();
+#endif
 int sm_count();                   // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
 int l2_cache_bytes();             // CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE
 int max_smem_per_sm();            // CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
@@ -56,6 +64,9 @@ bool is_device_lost_error(int code);
 void set_device_lost_handler(DeviceLostFn f);
 
 size_t mem_free();
+#ifndef NC_HIP
+size_t mem_free_cuda(); // cuMemGetInfo, bypassing the Windows physical VRAM override
+#endif
 size_t mem_total();
 std::string pci_bus_id();           // of the CUDA device, "" = unknown
 u64 device_bytes();                 // device memory this process holds through alloc() and vmm_commit()

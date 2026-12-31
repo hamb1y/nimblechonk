@@ -39,6 +39,7 @@ struct SavedConv {
     std::string reasoning;
     std::vector<ToolCall> calls;
     size_t pre_gen_pos = 0;           // kv_ids.size() right before generation of this turn (exact rewind anchor)
+    int pre_gen_last_tok = -1;        // prompt's final token when pre_gen_pos == ids.size() - 1
     bool eos = false;
 };
 
@@ -74,11 +75,16 @@ struct RadixCkptInfo {
 bool same_tool_calls(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b);
 void render_messages_tail(const Tekken& tok, const std::vector<ChatMessage>& msgs,
                           size_t first, std::vector<int>& out_ids);
+// Pure-CPU check for whether incoming chat messages extend a saved conversation turn (used by Tier 1/1.5 & tests).
+bool conv_matches_prefix_check(const SavedConv& sc, const std::vector<ChatMessage>& msgs,
+                               const std::string& effort, const std::string& tools_json,
+                               std::string* reason_out = nullptr);
 
 class RadixCache {
 public:
     RadixOptions opts;
     std::vector<int> kv_ids; // tokens currently resident in engine KV cache
+    bool kv_has_images = false; // true whenever live KV contains vision embeddings
     SavedConv last_conv;
     u64 ckpt_clock = 0;
     u64 turn_seq = 0;
@@ -89,18 +95,21 @@ public:
     void init_disk(const std::string& resolved_dir, const Checkpoint* ck);
     bool spill_live_to_disk(Engine& eng, std::string* note_out = nullptr);
     size_t evict_ram_checkpoints(size_t keep_count, bool keep_root_only = false);
+    // Invalidate RAM checkpoints deeper than sink_len and recent_convs_ after DuoAttention KV window compaction.
+    void on_kv_compacted(int sink_len);
 
     void clear(Engine* eng);
 
     bool extends_last_conv(const Engine& eng, const std::vector<ChatMessage>& msgs,
                            const std::string& effort, const std::string& tools_json) const;
 
-    void save_checkpoint(Engine& eng, const std::string& preferred_label = "");
+    void save_checkpoint(Engine& eng, const std::string& preferred_label = "", bool force = false);
 
     // Resolve token-ID prefix via Tier 2 (exact-prefix), Tier 3 (radix-rewind), Tier 3.5 (nvme-radix), or Tier 4 (cold-reset).
+    // When allow_full_match is true (e.g. multimodal pre-image prefix), live_common may equal ids.size().
     size_t resolve_prefix_ids(Engine& eng,
                               const std::vector<int>& ids, bool reuse_kv,
-                              std::string& mode_out);
+                              std::string& mode_out, bool allow_full_match = false);
 
     // Resolve chat prompt via Tier 1 (msg-continue) or fall through to resolve_prefix_ids().
     std::vector<int> resolve_chat(Engine& eng, const Tekken& tok, int eos_id,
@@ -112,7 +121,11 @@ public:
                      const std::string& effort, const std::string& tools_json,
                      const std::string& content, const std::string& reasoning,
                      const std::vector<ToolCall>& calls, bool hit_eos,
-                     size_t pre_gen_pos = 0);
+                     size_t pre_gen_pos = 0, int pre_gen_last_tok = -1);
+
+    // Pure-CPU trie inspection/insertion helpers (used by CPU unit tests without GPU Engine).
+    void test_insert_checkpoint(const std::vector<int>& ids, const std::string& label, size_t dummy_floats = 4);
+    size_t test_find_deepest_depth(const std::vector<int>& ids, size_t max_depth) const;
 
     std::vector<RadixCkptInfo> snapshot() const;
 

@@ -74,7 +74,11 @@ __device__ __forceinline__ float wsum(float v) {
 }
 __device__ __forceinline__ float silu(float a) { return a / (1.0f + expf(-a)); }
 
-extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float* __restrict__ db, float* __restrict__ y,
+extern "C" __global__
+#ifdef NC_HIP
+__launch_bounds__(GT)
+#endif
+void gdp_step(const float* __restrict__ qkvg, const float* __restrict__ db, float* __restrict__ y,
                                     float* __restrict__ S, float* __restrict__ hist, const float* __restrict__ conv,
                                     const float* __restrict__ negA, const float* __restrict__ dtb,
                                     const float* __restrict__ onorm, int B, float eps, const unsigned* run_if, AheadArg ah
@@ -126,7 +130,13 @@ extern "C" __global__ void gdp_step(const float* __restrict__ qkvg, const float*
             for (int tap = 0; tap < GW; tap++) {
                 const int fb = b - (GW - 1) + tap;            // frame index relative to the first token of this call
                 const float f = fb >= 0 ? qkvg[fb * QROW + c] : hist[(size_t)c * (GW - 1) + (GW - 1) + fb];
+#ifdef NC_HIP
+                // Match gdp_pf_prep's rounding even when the HIP compiler does not contract multiply-adds.
+                if (GW == 2) { if (tap == 0) a = f; else a = __fmaf_rn(a, w[0], __fmul_rn(f, w[1])); }
+                else a = tap == 0 ? __fmul_rn(f, w[0]) : __fmaf_rn(f, w[tap], a);
+#else
                 a = tap == 0 ? f * w[0] : a + f * w[tap];
+#endif
             }
             sM[si] = silu(a);
         }
@@ -619,10 +629,12 @@ extern "C" __global__ void __launch_bounds__(GPT) gdp_pf_prep(const float* __res
         const int u = idx / GDV, i = idx - u * GDV;
         pk[OFF_V + i * NVSP + u] = sM[NG * GDK + u * GDV + i];
     }
+#if !VV4
     for (int idx = t; idx < GDV * (NVSP - NVS); idx += GPT) {           // padding (never used; keeps the scratch defined)
         const int i = idx / (NVSP - NVS), u = NVS + idx - i * (NVSP - NVS);
         pk[OFF_V + i * NVSP + u] = 0.0f;
     }
+#endif
     __syncthreads();
     for (int g = t; g < NG; g += GPT) pk[1 + GR + g] = 1.0f / sqrtf(sN[g] + 1e-6f);
     for (int idx = t; idx < NG * NG; idx += GPT) {
@@ -747,9 +759,8 @@ extern "C" __global__ void __launch_bounds__(GST) gdp_pf_scan(const float* __res
 
 // ---- 2b. scan, shared-memory staged (the default when the batch fits): same threads, same arithmetic, same order
 //          as gdp_pf_scan, but the block's part of the records (scalars, G, its rows' v) for GTB tokens at a time is
-//          copied ONCE per block into shared memory with cp.async (double-buffered: the next batch streams in while
-//          the current one is computed), instead of every thread re-reading the head's whole record from L2 at every
-//          token. Dynamic shared memory: 2 * GTB * TOKF floats.
+//          copied ONCE per block into shared memory. CUDA double-buffers cp.async copies; HIP cooperatively loads
+//          one batch at a time into a single LDS buffer. Each buffer holds GTB * TOKF floats.
 #define RPB2  (GST2 / GTPR)
 #define TOKF  (NSCP + NG * GCOLS + RPB2 * NVSP)
 #define NQ_SC (NSCP / 4)
@@ -757,11 +768,17 @@ extern "C" __global__ void __launch_bounds__(GST) gdp_pf_scan(const float* __res
 #define NQ_V  (RPB2 * NVSP / 4)
 #define NQ    (NQ_SC + NQ_G + NQ_V)
 __device__ __forceinline__ void cpa16(float* sdst, const float* gsrc) {
+#ifdef NC_HIP
+    *(float4*)sdst = *(const float4*)gsrc;
+#else
     const unsigned sa = (unsigned)__cvta_generic_to_shared(sdst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(gsrc) : "memory");
+#endif
 }
+#ifndef NC_HIP
 __device__ __forceinline__ void cpa_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 __device__ __forceinline__ void cpa_wait1() { asm volatile("cp.async.wait_group 1;\n" ::: "memory"); }
+#endif
 
 __device__ __forceinline__ void pf2_issue(float* buf, const float* __restrict__ pack, int h, int i0, int tb0, int n, int t) {
     for (int q = t; q < n * NQ; q += GST2) {
@@ -780,8 +797,7 @@ __device__ __forceinline__ void pf2_issue(float* buf, const float* __restrict__ 
 extern "C" __global__ void __launch_bounds__(GST2) gdp_pf_scan2(const float* __restrict__ pack, float* __restrict__ y,
                                                                float* __restrict__ S, int Mc)
 {
-    extern __shared__ float4 smem4[];
-    float* const smem = (float*)smem4;
+    extern __shared__ __align__(16) float smem[];
     const int h = blockIdx.y, t = threadIdx.x;
     const int c0 = t % GTPR, r0 = t / GTPR;
     const int i0 = blockIdx.x * RPB2;
@@ -795,18 +811,25 @@ extern "C" __global__ void __launch_bounds__(GST2) gdp_pf_scan2(const float* __r
         s[jj] = (act && INB(j)) ? Sh[(size_t)i * GDK + j] : 0.0f;
     }
     const int nb = (Mc + GTB - 1) / GTB;
+#ifndef NC_HIP
     pf2_issue(smem, pack, h, i0, 0, Mc < GTB ? Mc : GTB, t);
     cpa_commit();
+#endif
     for (int bt = 0; bt < nb; bt++) {
+        const int n = Mc - bt * GTB < GTB ? Mc - bt * GTB : GTB;
+#ifdef NC_HIP
+        pf2_issue(smem, pack, h, i0, bt * GTB, n, t);
+        const float* const buf = smem;
+#else
         if (bt + 1 < nb) {
-            const int tb = (bt + 1) * GTB, n = Mc - tb < GTB ? Mc - tb : GTB;
-            pf2_issue(smem + ((bt + 1) & 1) * (GTB * TOKF), pack, h, i0, tb, n, t);
+            const int tb = (bt + 1) * GTB, next = Mc - tb < GTB ? Mc - tb : GTB;
+            pf2_issue(smem + ((bt + 1) & 1) * (GTB * TOKF), pack, h, i0, tb, next, t);
         }
         cpa_commit();
         cpa_wait1();
-        __syncthreads();
         const float* const buf = smem + (bt & 1) * (GTB * TOKF);
-        const int n = Mc - bt * GTB < GTB ? Mc - bt * GTB : GTB;
+#endif
+        __syncthreads();
         for (int k = 0; k < n; k++) {
             const float* const rec = buf + k * TOKF;
             const int tt = bt * GTB + k;
@@ -952,6 +975,11 @@ void gdp_prefill_tune(int variant, int threads, int tokens_per_batch) {
     g_pf_variant = variant; g_pf_threads = threads; g_pf_tb = tokens_per_batch;
 }
 static const size_t PF_SMEM_MAX = 48 * 1024;   // dynamic shared memory without an opt-in attribute
+#ifdef NC_HIP
+static constexpr size_t PF_BUFFERS = 1;
+#else
+static constexpr size_t PF_BUFFERS = 2;
+#endif
 
 static void pf_compile(GdpCore* g) {
     side_wait();
@@ -975,7 +1003,8 @@ static void pf_compile(GdpCore* g) {
     const PfLayout L = pf_layout(d, g->tpr, g->cpt);
     const size_t NG = (size_t)d.r + 1;
     const size_t tokf = L.nscp + NG * L.gcols + (size_t)(st2 / g->tpr) * L.nvsp;
-    int tb = (int)(PF_SMEM_MAX / (2 * tokf * sizeof(f32)));
+    const size_t batch_bytes_per_token = PF_BUFFERS * tokf * sizeof(f32);
+    int tb = (int)(PF_SMEM_MAX / batch_bytes_per_token);
     if (tb > 16) tb = 16;
     if (g_pf_tb > 0 && g_pf_tb < tb) tb = g_pf_tb;
     int variant = g_pf_variant > 0 ? g_pf_variant : 2;
@@ -984,7 +1013,7 @@ static void pf_compile(GdpCore* g) {
     g->pf_st = st;
     g->pf_variant = variant;
     g->pf_tb = variant == 2 ? tb : 0;
-    g->pf_smem = variant == 2 ? (u32)(2 * (size_t)tb * tokf * sizeof(f32)) : 0;
+    g->pf_smem = variant == 2 ? (u32)(tb * batch_bytes_per_token) : 0;
     static std::map<std::string, Module*> cache;
     std::vector<std::string> defs = {
         strf("GH=%d", d.heads), strf("GDK=%d", d.dk), strf("GDV=%d", d.dv), strf("GR=%d", d.r), strf("GW=%d", d.conv),

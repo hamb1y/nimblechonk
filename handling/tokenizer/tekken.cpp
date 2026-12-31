@@ -820,10 +820,14 @@ Tekken Tekken::load(const std::string& path, const TekkenOptions& opt) {
     size_t k;
     while ((k = fread(buf, 1, sizeof buf, f)) > 0) {
         data.append(buf, k);
-        if (data.size() > (1ull << 30)) die("%s: larger than 1 GiB, not a tekken.json", path.c_str());
+        if (data.size() > (1ull << 30)) {
+            fclose(f);
+            die("%s: larger than 1 GiB, not a tekken.json", path.c_str());
+        }
     }
-    if (ferror(f)) die("read error on %s", path.c_str());
+    const bool had_err = ferror(f) != 0;
     fclose(f);
+    if (had_err) die("read error on %s", path.c_str());
     return parse(data.data(), data.size(), opt, path.c_str());
 }
 

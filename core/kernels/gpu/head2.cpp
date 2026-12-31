@@ -20,8 +20,10 @@ const char* H2_SRC = R"KS(
 typedef unsigned int u32;
 typedef unsigned long long u64;
 #define WS(t) for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+#ifndef NC_HIP
 __device__ __forceinline__ u64 h2_ef_policy() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
 __device__ __forceinline__ uint4 h2_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
+#endif
 __device__ __forceinline__ float h2_cw(u32 hw, int k, u32 Eb) {
     const u32 h = (hw >> (8 * k)) & 0xFFu, d = h & 15u;
     const u32 wb = (((h & 0x80u) << 24) | ((h & 0x70u) << 16) | 0x00080000u) + Eb - (d << 23);
@@ -160,7 +162,7 @@ extern "C" __global__ void h2f_b2(const unsigned char* __restrict__ HP, const un
                                   const u32* __restrict__ XP, const u32* __restrict__ XE,
                                   const float* __restrict__ x, float* __restrict__ y,
                                   int rows, int nb, int hb, int lb, int R) {
-    extern __shared__ float smem[];
+    extern __shared__ __align__(16) float smem[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
     const size_t cols = (size_t)nb * 32;
     const bool active = tid < nb;
@@ -231,7 +233,7 @@ extern "C" __global__ void h2f_b3(const unsigned char* __restrict__ HP, const un
                                   const u32* __restrict__ XP, const u32* __restrict__ XE,
                                   const float* __restrict__ x, float* __restrict__ y,
                                   int rows, int nb, int hb, int lb, int R) {
-    extern __shared__ float smem[];
+    extern __shared__ __align__(16) float smem[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
     const size_t cols = (size_t)nb * 32;
     const bool active = tid < nb;
@@ -322,7 +324,9 @@ __device__ __forceinline__ void h2c_logits_impl(const unsigned char* __restrict_
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
     const size_t cols = (size_t)nb * 32;
     const bool active = tid < nb;
+#ifndef NC_HIP
     const u64 pol = h2_ef_policy();
+#endif
     const int r0 = blockIdx.x * R;
     const int rn = min(R, rows - r0);
     u32 e0 = 0, e1 = 0;
@@ -332,8 +336,13 @@ __device__ __forceinline__ void h2c_logits_impl(const unsigned char* __restrict_
         float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
         if (active) {
             const unsigned char* h = HP + (size_t)(r0 + rl) * (size_t)hb;
+#ifdef NC_HIP
+            const uint4* hp = (const uint4*)h + 2 * tid;
+            const uint4 a = hp[0], b4 = hp[1];
+#else
             const uint4 a = h2_ld4_ef(h + 32 * (size_t)tid, pol);
             const uint4 b4 = h2_ld4_ef(h + 32 * (size_t)tid + 16, pol);
+#endif
             const u32 Eb = (u32)h[cols + tid] << 23;
             const u32 hw[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
             float p00 = 0.f, p10 = 0.f, p20 = 0.f, p30 = 0.f;
@@ -415,7 +424,9 @@ __device__ __forceinline__ void h2c_bounds_impl(const unsigned char* __restrict_
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
     const size_t cols = (size_t)nb * 32;
     const bool active = tid < nb;
+#ifndef NC_HIP
     const u64 pol = h2_ef_policy();
+#endif
     const int r0 = blockIdx.x * R;
     const int rn = min(R, rows - r0);
     u32 e0 = 0, e1 = 0;
@@ -427,8 +438,13 @@ __device__ __forceinline__ void h2c_bounds_impl(const unsigned char* __restrict_
         float l0 = 0.f, l1 = 0.f, l2 = 0.f, l3 = 0.f;
         if (active) {
             const unsigned char* h = HP + (size_t)(r0 + rl) * (size_t)hb;
+#ifdef NC_HIP
+            const uint4* hp = (const uint4*)h + 2 * tid;
+            const uint4 a = hp[0], b4 = hp[1];
+#else
             const uint4 a = h2_ld4_ef(h + 32 * (size_t)tid, pol);
             const uint4 b4 = h2_ld4_ef(h + 32 * (size_t)tid + 16, pol);
+#endif
             const u32 Eb = (u32)h[cols + tid] << 23;
             const u32 hw[8] = {a.x, a.y, a.z, a.w, b4.x, b4.y, b4.z, b4.w};
             float p00 = 0.f, p10 = 0.f, p20 = 0.f, p30 = 0.f;

@@ -80,20 +80,27 @@ static u64 row_bytes(const Hdr& h) {
 // The file size a header announces, by arithmetic alone (no allocation, no loop over the announced sizes). false: the
 // sizes do not fit in 62 bits. The header fields must be within the plausibility bounds of open_checked.
 static bool plan_bytes(const Hdr& h, u64* out) {
-    typedef unsigned __int128 u128;
-    const u128 P = h.piece_bytes;
-    u128 t = HDR_BYTES;
-    auto blob = [&](u128 total, u128 count) { t += count * (total + 4 * ((total + P - 1) / P)); };
-    blob((u128)(u32)h.n_tokens * 4, 1);
-    blob(h.extra_bytes, 1);
-    blob((u128)h.g_floats * 4, (u128)(u32)h.n_gdp);
-    const u128 bpt = row_bytes(h), rpc = h.rows_per_chunk;
+    // Reject each product before multiplying. Blob sizes and chunk counts fit in
+    // 64 bits under open_checked's bounds, even when their sum would overflow.
+    constexpr u64 limit = (u64{1} << 62) - 1;
+    u64 t = HDR_BYTES;
+    auto add = [&](u64 count, u64 bytes) {
+        if (count && bytes > (limit - t) / count) return false;
+        t += count * bytes;
+        return true;
+    };
+    const u64 P = h.piece_bytes;
+    auto blob = [&](u64 total, u64 count) {
+        return add(count, total) && add(count, 4 * ((total + P - 1) / P));
+    };
+    if (!blob((u64)h.n_tokens * 4, 1) || !blob(h.extra_bytes, 1) ||
+        !blob(h.g_floats * 4, h.n_gdp)) return false;
+    const u64 bpt = row_bytes(h), rpc = h.rows_per_chunk;
     for (int c = 0; c < h.n_att; c++) {
-        const u128 rows = (u128)(u32)h.a_rows[c];
-        t += rows * bpt + 4 * ((rows + rpc - 1) / rpc);
+        const u64 rows = h.a_rows[c];
+        if (!add(rows, bpt) || !add((rows + rpc - 1) / rpc, 4)) return false;
     }
-    if (t >> 62) return false;
-    *out = (u64)t;
+    *out = t;
     return true;
 }
 

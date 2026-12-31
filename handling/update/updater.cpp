@@ -1,8 +1,9 @@
 // updater.cpp — GitHub Release checker, `nimblechonk update`, and consented startup auto-updater.
 #include "update/updater.h"
 
-#include <sys/wait.h>
-#include <unistd.h>
+#include "subprocess.h"
+#include "platform/fs.h"
+#include <climits>
 
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@ std::tuple<int, int, int> parse_semver_tuple(const std::string& raw) {
         if (raw[i] >= '0' && raw[i] <= '9') {
             int val = 0;
             while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9') {
+                if (val > (INT_MAX - (raw[i] - '0')) / 10) return {};
                 val = val * 10 + (raw[i] - '0');
                 i++;
             }
@@ -40,44 +42,55 @@ std::tuple<int, int, int> parse_semver_tuple(const std::string& raw) {
     return {parts[0], parts[1], parts[2]};
 }
 
-std::string run_cmd_capture(const std::string& cmd, int* exit_code = nullptr) {
-    FILE* fp = popen(cmd.c_str(), "r");
-    if (!fp) {
-        if (exit_code) *exit_code = -1;
-        return "";
+bool valid_github_repo_slug(const std::string& repo) {
+    size_t slash = repo.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 >= repo.size()) return false;
+    if (repo.find('/', slash + 1) != std::string::npos) return false;
+    if (repo.find("..") != std::string::npos) return false;
+    for (char c : repo) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/';
+        if (!ok) return false;
     }
-    std::string out;
-    char buf[512];
-    size_t n = 0;
-    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
-        if (out.size() < 262144) out.append(buf, n);
+    return true;
+}
+
+bool is_offline_mode(const NimbleConfig& cfg) {
+    if (cfg.telemetry.offline) return true;
+    if (const char* env_off = std::getenv("NIMBLECHONK_OFFLINE")) {
+        std::string v(env_off);
+        if (v == "1" || v == "true" || v == "on" || v == "yes") return true;
     }
-    int st = pclose(fp);
-    if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-    return out;
+    return false;
 }
 
 bool apply_git_update_and_rebuild(const std::string& root_dir, std::string& err) {
-    if (access((root_dir + "/.git").c_str(), F_OK) != 0) {
+#ifdef _WIN32
+    err = "Close NimbleChonk before updating and rebuilding on Windows.";
+    return false;
+#else
+    if (!plat::path_exists(root_dir + "/.git")) {
         err = "installation directory '" + root_dir + "' is not a git checkout";
         return false;
     }
-    std::string dirty = run_cmd_capture("git -C \"" + root_dir + "\" status --porcelain 2>/dev/null");
+    const std::string qroot = shell_quote(root_dir);
+    std::string dirty = run_capture("git -C " + qroot + " status --porcelain 2>/dev/null");
     if (!dirty.empty()) {
         err = "working tree in '" + root_dir + "' has local modifications; commit or stash them before updating";
         return false;
     }
     fprintf(stderr, "[update] Fetching latest changes from origin...\n");
-    if (system(("git -C \"" + root_dir + "\" fetch --tags origin && git -C \"" + root_dir + "\" pull --ff-only").c_str()) != 0) {
+    if (system(("git -C " + qroot + " fetch --tags origin && git -C " + qroot + " pull --ff-only").c_str()) != 0) {
         err = "git pull --ff-only failed";
         return false;
     }
     fprintf(stderr, "[update] Rebuilding NimbleChonk (Ninja -j6)...\n");
-    if (system(("cmake --build \"" + root_dir + "/build\" -j6").c_str()) != 0) {
+    if (system(("cmake --build " + shell_quote(root_dir + "/build") + " -j6").c_str()) != 0) {
         err = "cmake --build failed";
         return false;
     }
     return true;
+#endif
 }
 
 } // namespace
@@ -93,15 +106,16 @@ int compare_semver(const std::string& a, const std::string& b) {
 UpdateCheckResult check_latest_release(const std::string& repo, int timeout_s) {
     UpdateCheckResult r;
     r.current_version = build_version();
-    if (repo.empty()) {
-        r.error = "empty update repo";
+    if (!valid_github_repo_slug(repo)) {
+        r.error = "invalid GitHub repository slug";
         return r;
     }
+    int safe_timeout = timeout_s > 0 ? (timeout_s > 60 ? 60 : timeout_s) : 3;
     int rc = -1;
-    std::string body = run_cmd_capture(
-        "curl -fsSL --max-time " + std::to_string(timeout_s) +
-        " -H 'Accept: application/vnd.github+json' -H 'User-Agent: nimblechonk' "
-        "'https://api.github.com/repos/" + repo + "/releases/latest' 2>/dev/null", &rc);
+    std::string body = run_capture(
+        "curl -fsSL --max-time " + std::to_string(safe_timeout) +
+        " -H \"Accept: application/vnd.github+json\" -H \"User-Agent: nimblechonk\" " +
+        shell_quote("https://api.github.com/repos/" + repo + "/releases/latest") + discard_stderr, &rc);
     if (rc != 0 || body.empty()) {
         r.error = "could not reach GitHub releases API";
         return r;
@@ -128,7 +142,7 @@ UpdateCheckResult check_latest_release(const std::string& repo, int timeout_s) {
 }
 
 int cmd_update(const NimbleConfig& cfg, const std::string& root_dir, bool check_only, bool assume_yes) {
-    if (cfg.telemetry.offline) {
+    if (is_offline_mode(cfg)) {
         fprintf(stderr, "error: cannot check for updates in --offline mode\n");
         return 1;
     }
@@ -148,7 +162,7 @@ int cmd_update(const NimbleConfig& cfg, const std::string& root_dir, bool check_
     if (check_only) return 10;
 
     if (!assume_yes) {
-        if (!isatty(STDIN_FILENO)) {
+        if (!interactive_input()) {
             fprintf(stderr, "Non-interactive shell: pass --yes to apply update.\n");
             return 1;
         }
@@ -172,11 +186,7 @@ int cmd_update(const NimbleConfig& cfg, const std::string& root_dir, bool check_
 }
 
 void maybe_handle_startup_update(const NimbleConfig& cfg, const std::string& root_dir, int argc, char** argv) {
-    if (cfg.telemetry.offline) return;
-    if (const char* env_off = std::getenv("NIMBLECHONK_OFFLINE")) {
-        std::string v(env_off);
-        if (v == "1" || v == "true" || v == "on" || v == "yes") return;
-    }
+    if (is_offline_mode(cfg)) return;
     if (const char* already = std::getenv("NIMBLECHONK_UPDATED"); already && std::string(already) == "1") return;
     if (!cfg.updates.auto_update && !cfg.updates.check_on_startup) return;
 
@@ -192,6 +202,7 @@ void maybe_handle_startup_update(const NimbleConfig& cfg, const std::string& roo
                     err.c_str(), r.current_version.c_str());
             return;
         }
+#ifndef _WIN32
         setenv("NIMBLECHONK_UPDATED", "1", 1);
         std::string new_bin = root_dir + "/build/nimblechonk";
         std::vector<char*> new_argv;
@@ -203,6 +214,7 @@ void maybe_handle_startup_update(const NimbleConfig& cfg, const std::string& roo
         execv(new_bin.c_str(), new_argv.data());
         // If execv fails, continue running current binary
         fprintf(stderr, "[update] execv failed; continuing with current binary.\n");
+#endif
     } else {
         fprintf(stderr, "[update] NimbleChonk %s is available (current v%s). Run `nimblechonk update` to upgrade.\n",
                 r.latest_version.c_str(), r.current_version.c_str());

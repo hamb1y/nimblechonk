@@ -2,6 +2,26 @@
 
 All notable changes to NimbleChonk are documented here.
 
+## v1.4.0 (unreleased)
+
+### Hardware preview
+
+- CUDA now selects a PTX target supported by the loaded NVRTC compiler and the device. Architecture-specific targets require an exact hardware match. Run `python tools/check_nvrtc.py --library /path/to/libnvrtc.so` to compile two representative kernels without a GPU.
+- [Linux HIP](docs/hip.md) supports building for wave32 gfx1030, gfx11 and gfx12. This adapts [Kris1225-hash’s RDNA 2 work in #8](https://github.com/hamb1y/nimblechonk/pull/8). The additional AMD families need hardware validation.
+- [Windows x64](docs/WINDOWS.md) uses native IOCP, CUDA DLL discovery, vcpkg and per-file CPU flags. The WDDM VRAM fallback and CPU utilization accounting draw on [bexem’s Windows work in #5](https://github.com/hamb1y/nimblechonk/pull/5). Windows builds and GPU inference are experimental.
+
+### Handling
+
+- Chat and tokenization share history normalization for Pi compaction [#4](https://github.com/hamb1y/nimblechonk/issues/4). Chat accepts images in tool results, nested effort and disabled thinking. SSE buffers names, skips unnamed tools and preserves UTF-8 across stop boundaries.
+- Generation failures before streaming return HTTP errors. Failures after the first event use an SSE error. The engine queue now handles disconnects and shutdown through shared request state.
+- Radix retries save the checkpoint before the last prompt token. Window compaction prunes incompatible checkpoints. Vision sessions stay out of disk spillover.
+- Added CLI overrides for GDP, head quantization, host KV and MTP. Help exits successfully. These changes include selected contributions from [carteakey’s #11](https://github.com/hamb1y/nimblechonk/pull/11) and [#12](https://github.com/hamb1y/nimblechonk/pull/12).
+- Existing installer defaults for legacy expfile and disabled DFlash2 remain readable. Migrate explicit old-format paths to `tiering.expfile2` and disable DFlash2 before upgrading. The Windows updater requires a manual rebuild after closing the executable.
+
+### Verification
+
+Run `ctest --test-dir build --output-on-failure` after building. Use `-LE network` on hosts that prohibit localhost sockets. Hardware-specific validation is separate from these CPU checks.
+
 ## v1.2.5 (2026-12-30)
 
 ### Fixed

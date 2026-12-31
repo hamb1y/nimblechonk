@@ -9,9 +9,8 @@
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0602
 #endif
+#include "platform/io.h"  // before the Windows OPEN_EXISTING macro
 #include <windows.h>
-
-#include "platform/io.h"
 
 #include <algorithm>
 #include <cstring>
@@ -52,8 +51,30 @@ std::wstring widen_long_path(const std::string& utf8) {
 
 struct FileImpl {
     HANDLE handle = INVALID_HANDLE_VALUE;
+    HANDLE handle_buf = INVALID_HANDLE_VALUE; // Companion buffered handle for unaligned OPEN_DIRECT fallback
     bool overlapped = false;
+    uint32_t sector_size = 4096;
 };
+
+uint32_t query_sector_size_raw(HANDLE h) {
+    if (h == INVALID_HANDLE_VALUE) return 4096u;
+    FILE_STORAGE_INFO si{};
+    if (!GetFileInformationByHandleEx(h, FileStorageInfo, &si, sizeof(si))) return 4096u;
+    uint32_t s = std::max<uint32_t>(si.LogicalBytesPerSector, si.PhysicalBytesPerSectorForAtomicity);
+    return (s == 0 || (s & (s - 1)) != 0) ? 4096u : s;
+}
+
+inline bool is_direct_aligned(uint64_t off, const void* buf, uint32_t len, uint32_t sector) {
+    const uint64_t mask = static_cast<uint64_t>(sector) - 1ull;
+    return ((off & mask) == 0) && ((len & mask) == 0) &&
+           ((reinterpret_cast<uintptr_t>(buf) & static_cast<uintptr_t>(mask)) == 0);
+}
+
+HANDLE transfer_handle(FileImpl* file, uint64_t offset, const void* buffer, uint32_t len) {
+    if (file->handle_buf != INVALID_HANDLE_VALUE &&
+        !is_direct_aligned(offset, buffer, len, file->sector_size)) return file->handle_buf;
+    return file->handle;
+}
 
 OpenError winerr_to_open_err(DWORD e) {
     switch (e) {
@@ -97,6 +118,14 @@ DWORD flags_to_winflags(uint32_t flags) {
     return wf;
 }
 
+HANDLE open_companion_buffered(HANDLE orig, uint32_t flags) {
+    uint32_t buf_flags = flags & ~(OPEN_DIRECT | OPEN_CREATE_NEW | OPEN_CREATE_ALWAYS | OPEN_TEMP_DELETE);
+    DWORD share = flags_to_share(flags);
+    // Companion handle is best-effort (fails cleanly if OPEN_EXCLUSIVE was requested)
+    if (share == 0) return INVALID_HANDLE_VALUE;
+    return ReOpenFile(orig, flags_to_access(buf_flags), share, flags_to_winflags(buf_flags));
+}
+
 } // namespace
 
 FileHandle open_file(const std::string& path, uint32_t flags, OpenError* open_err, uint32_t* sys_err) {
@@ -114,6 +143,10 @@ FileHandle open_file(const std::string& path, uint32_t flags, OpenError* open_er
     auto* f = new FileImpl();
     f->handle = h;
     f->overlapped = (flags & OPEN_ASYNC) != 0;
+    f->sector_size = query_sector_size_raw(h);
+    if (flags & OPEN_DIRECT) {
+        f->handle_buf = open_companion_buffered(h, flags);
+    }
     return FileHandle{f};
 }
 
@@ -132,6 +165,10 @@ FileHandle reopen_file(FileHandle orig, uint32_t flags, uint32_t* sys_err) {
     auto* nf = new FileImpl();
     nf->handle = h;
     nf->overlapped = (flags & OPEN_ASYNC) != 0;
+    nf->sector_size = query_sector_size_raw(h);
+    if (flags & OPEN_DIRECT) {
+        nf->handle_buf = open_companion_buffered(h, flags);
+    }
     return FileHandle{nf};
 }
 
@@ -139,6 +176,7 @@ void close_file(FileHandle& fh) {
     auto* f = static_cast<FileImpl*>(fh.impl);
     if (!f) return;
     fh.impl = nullptr;
+    if (f->handle_buf != INVALID_HANDLE_VALUE) CloseHandle(f->handle_buf);
     if (f->handle != INVALID_HANDLE_VALUE) CloseHandle(f->handle);
     delete f;
 }
@@ -171,10 +209,7 @@ bool set_io_priority_low(FileHandle fh) {
 uint32_t storage_sector_size(FileHandle fh) {
     auto* f = static_cast<FileImpl*>(fh.impl);
     if (!f || f->handle == INVALID_HANDLE_VALUE) return 0;
-    FILE_STORAGE_INFO si{};
-    if (!GetFileInformationByHandleEx(f->handle, FileStorageInfo, &si, sizeof(si))) return 4096u;
-    uint32_t s = std::max<uint32_t>(si.LogicalBytesPerSector, si.PhysicalBytesPerSectorForAtomicity);
-    return (s == 0 || (s & (s - 1)) != 0) ? 4096u : s;
+    return f->sector_size ? f->sector_size : 4096u;
 }
 
 bool flush_file(FileHandle fh) {
@@ -191,6 +226,7 @@ IoStatus pread_exact(FileHandle fh, uint64_t offset, void* dst, uint32_t len,
         if (sys_err) *sys_err = ERROR_INVALID_HANDLE;
         return IoStatus::Error;
     }
+    const HANDLE h = transfer_handle(f, offset, dst, len);
     OVERLAPPED ov{};
     ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
     ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
@@ -206,11 +242,11 @@ IoStatus pread_exact(FileHandle fh, uint64_t offset, void* dst, uint32_t len,
         ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(ev) | 1u);
     }
     DWORD n = 0;
-    BOOL ok = ReadFile(f->handle, dst, len, f->overlapped ? nullptr : &n, &ov);
+    BOOL ok = ReadFile(h, dst, len, f->overlapped ? nullptr : &n, &ov);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     if (f->overlapped) {
         if (ok || err == ERROR_IO_PENDING) {
-            ok = GetOverlappedResult(f->handle, &ov, &n, TRUE);
+            ok = GetOverlappedResult(h, &ov, &n, TRUE);
             err = ok ? ERROR_SUCCESS : GetLastError();
         }
         CloseHandle(ev);
@@ -230,6 +266,7 @@ IoStatus pwrite_exact(FileHandle fh, uint64_t offset, const void* src, uint32_t 
         if (sys_err) *sys_err = ERROR_INVALID_HANDLE;
         return IoStatus::Error;
     }
+    const HANDLE h = transfer_handle(f, offset, src, len);
     OVERLAPPED ov{};
     ov.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
     ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
@@ -244,11 +281,11 @@ IoStatus pwrite_exact(FileHandle fh, uint64_t offset, const void* src, uint32_t 
         ov.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<uintptr_t>(ev) | 1u);
     }
     DWORD n = 0;
-    BOOL ok = WriteFile(f->handle, src, len, f->overlapped ? nullptr : &n, &ov);
+    BOOL ok = WriteFile(h, src, len, f->overlapped ? nullptr : &n, &ov);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     if (f->overlapped) {
         if (ok || err == ERROR_IO_PENDING) {
-            ok = GetOverlappedResult(f->handle, &ov, &n, TRUE);
+            ok = GetOverlappedResult(h, &ov, &n, TRUE);
             err = ok ? ERROR_SUCCESS : GetLastError();
         }
         CloseHandle(ev);
@@ -298,8 +335,6 @@ IoStatus write_sync(FileHandle fh, const void* src, uint32_t len, uint32_t* writ
 
 // ------------------------------------------------------------------ AsyncIoQueue (Win32 IOCP)
 struct AsyncIoQueue::Impl {
-    static constexpr uintptr_t kOpMarker = 1u;
-
     struct WinOp {
         OVERLAPPED ov{};
         uintptr_t user_key = 0;
@@ -333,13 +368,18 @@ bool AsyncIoQueue::bind_file(FileHandle fh, uintptr_t default_key) {
     if (!is_valid()) return false;
     auto* f = static_cast<FileImpl*>(fh.impl);
     if (!f || f->handle == INVALID_HANDLE_VALUE) return false;
-    return CreateIoCompletionPort(f->handle, impl_->port, static_cast<ULONG_PTR>(default_key), 0) != nullptr;
+    if (!f->overlapped || !CreateIoCompletionPort(f->handle, impl_->port, default_key, 0)) return false;
+    return f->handle_buf == INVALID_HANDLE_VALUE ||
+           CreateIoCompletionPort(f->handle_buf, impl_->port, default_key, 0) != nullptr;
 }
 
 bool AsyncIoQueue::submit(const IoRequest& req) {
     if (!is_valid()) return false;
     auto* f = static_cast<FileImpl*>(req.file.impl);
     if (!f || f->handle == INVALID_HANDLE_VALUE) return false;
+    if (!f->overlapped) return false;
+    if (req.len == 0) return post_user(req.user_key, req.user_ptr, 0);
+    const HANDLE h = transfer_handle(f, req.offset, req.buf, req.len);
     auto* op = new Impl::WinOp();
     op->ov.Offset = static_cast<DWORD>(req.offset & 0xFFFFFFFFull);
     op->ov.OffsetHigh = static_cast<DWORD>(req.offset >> 32);
@@ -348,10 +388,14 @@ bool AsyncIoQueue::submit(const IoRequest& req) {
     op->len = req.len;
     op->is_io = true;
     BOOL ok = req.is_write
-        ? WriteFile(f->handle, req.buf, req.len, nullptr, &op->ov)
-        : ReadFile(f->handle, req.buf, req.len, nullptr, &op->ov);
+        ? WriteFile(h, req.buf, req.len, nullptr, &op->ov)
+        : ReadFile(h, req.buf, req.len, nullptr, &op->ov);
     if (!ok) {
         DWORD e = GetLastError();
+        // An immediate EOF posts no IOCP packet. Deliver it like a zero-byte
+        // async read so every accepted request has exactly one completion.
+        if (e == ERROR_HANDLE_EOF && !req.is_write &&
+            PostQueuedCompletionStatus(impl_->port, 0, req.user_key, &op->ov)) return true;
         if (e != ERROR_IO_PENDING) {
             delete op;
             return false;

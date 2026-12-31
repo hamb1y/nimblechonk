@@ -3,20 +3,24 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
-#include <sys/stat.h>
+#include "platform/fs.h"
 #include <vector>
+
+#include "common/base.h"
 
 namespace nc {
 namespace {
 
 bool path_exists(const std::string& p) {
-    struct stat st{};
-    return stat(p.c_str(), &st) == 0;
+    return plat::path_exists(p);
 }
 
 std::string trim(const std::string& s) {
@@ -155,9 +159,10 @@ bool parse_int(const std::string& val, bool is_null, int& out) {
     if (is_null) return false;
     std::string s = trim(val);
     if (s.empty()) return false;
+    errno = 0;
     char* end = nullptr;
     long v = std::strtol(s.c_str(), &end, 10);
-    if (end == s.c_str() || *end != '\0') return false;
+    if (end == s.c_str() || *end != '\0' || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
     out = (int)v;
     return true;
 }
@@ -166,9 +171,10 @@ bool parse_double(const std::string& val, bool is_null, double& out) {
     if (is_null) return false;
     std::string s = trim(val);
     if (s.empty()) return false;
+    errno = 0;
     char* end = nullptr;
     double v = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+    if (end == s.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(v)) return false;
     out = v;
     return true;
 }
@@ -215,7 +221,7 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "model.effort") {
         if (!need_str(c.model.effort)) return false;
         std::string e = lower(c.model.effort);
-        if (e != "low" && e != "high" && e != "max") { err = "model.effort must be low|high|max"; return false; }
+        if (e != "none" && e != "low" && e != "high" && e != "max") { err = "model.effort must be none|low|high|max"; return false; }
         c.model.effort = e;
         return true;
     }
@@ -311,6 +317,22 @@ bool set_key(NimbleConfig& c, const std::string& key, const std::string& val, bo
     if (key == "tiering.topics") return need_str(c.tiering.topics);
     if (key == "tiering.topics_any_ident") return need_bool(c.tiering.topics_any_ident);
     if (key == "tiering.route_map") return need_str(c.tiering.route_map);
+    // Accept the inactive defaults written by the v1.2 installer. Fail explicitly
+    // when a user selected a retired format instead of silently changing models.
+    if (key == "tiering.expfile") {
+        if (is_null || val.empty() || lower(val) == "auto" || lower(val) == "off") return true;
+        err = "legacy tiering.expfile was removed; use tiering.expfile2 with an experts2.ncx file";
+        return false;
+    }
+    if (key == "dflash2.enabled") {
+        bool enabled = false;
+        if (!need_bool(enabled)) return false;
+        if (enabled) err = "DFlash2 was removed; disable dflash2.enabled to upgrade";
+        return !enabled;
+    }
+    if (key == "dflash2.model_dir" || key == "dflash2.quant" || key == "dflash2.verify_k" ||
+        key == "dflash2.draft_block" || key == "dflash2.tap_mode" || key == "dflash2.miss_gate" ||
+        key == "dflash2.use_selector" || key == "dflash2.selector_top_k") return true;
     if (key == "tiering.expfile2") return need_str(c.tiering.expfile2);
     if (key == "tiering.usage_path") return need_str(c.tiering.usage_path);
     if (key == "tiering.kernel_cache") return need_str(c.tiering.kernel_cache);
@@ -372,6 +394,9 @@ std::string expand_yaml_string(const std::string& raw) {
     // Leading ~/ or ~ expansion
     if (out == "~" || (out.size() >= 2 && out[0] == '~' && out[1] == '/')) {
         const char* home = std::getenv("HOME");
+#ifdef _WIN32
+        if (!home || !*home) home = std::getenv("USERPROFILE");
+#endif
         if (home && *home) {
             out = std::string(home) + out.substr(1);
         }
@@ -486,6 +511,9 @@ bool load_yaml_config(const std::string& path, NimbleConfig& cfg, std::string* e
 
 std::string find_default_config(const std::string& root_dir) {
     const char* home = std::getenv("HOME");
+#ifdef _WIN32
+    if (!home || !*home) home = std::getenv("USERPROFILE");
+#endif
     std::vector<std::string> cands;
     if (home && *home) {
         cands.push_back(std::string(home) + "/.config/nimblechonk/config.yaml");
@@ -506,14 +534,26 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
         std::string v = lower(trim(str(k)));
         return v.empty() || v == "1" || v == "on" || v == "true" || v == "yes";
     };
-    auto as_int = [&](const char* k) { return std::stoi(str(k)); };
-    auto as_dbl = [&](const char* k) { return std::stod(str(k)); };
+    auto as_int = [&](const char* k) {
+        int out = 0;
+        if (!parse_int(str(k), false, out)) die("invalid integer for --%s: '%s'", k, str(k).c_str());
+        return out;
+    };
+    auto as_dbl = [&](const char* k) {
+        double out = 0.0;
+        if (!parse_double(str(k), false, out)) die("invalid number for --%s: '%s'", k, str(k).c_str());
+        return out;
+    };
 
     // model
     if (has("ckpt")) cfg.model.checkpoint = expand_yaml_string(str("ckpt"));
     if (has("checkpoint")) cfg.model.checkpoint = expand_yaml_string(str("checkpoint"));
     if (has("model-name")) cfg.model.name = str("model-name");
-    if (has("effort")) cfg.model.effort = lower(str("effort"));
+    if (has("effort")) {
+        std::string e = lower(trim(str("effort")));
+        if (e != "none" && e != "low" && e != "high" && e != "max") die("invalid --effort '%s' (expected none|low|high|max)", e.c_str());
+        cfg.model.effort = e;
+    }
 
     // memory
     if (has("ram-gb")) cfg.memory.ram_limit_gib = as_dbl("ram-gb");
@@ -531,6 +571,7 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("kv-window")) cfg.memory.kv_window = as_int("kv-window");
     if (has("kv-sink")) cfg.memory.kv_sink = as_int("kv-sink");
     if (has("kv")) cfg.memory.kv_fp8 = (lower(str("kv")) == "fp8");
+    if (has("kv-host-kv")) cfg.memory.kv_host_kv = as_bool("kv-host-kv");
     if (has("iq")) cfg.memory.iq_fp8 = (lower(str("iq")) == "fp8");
     if (has("no-grow")) cfg.memory.kv_grow = false;
     if (has("no-lock")) cfg.memory.lock_memory = false;
@@ -538,6 +579,9 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     // core & platform
     if (has("pack12")) cfg.core.pack12 = as_bool("pack12");
     if (has("dense-fp8")) cfg.core.dense_fp8 = as_bool("dense-fp8");
+    if (has("gdp-nvfp4")) cfg.core.gdp_nvfp4 = as_bool("gdp-nvfp4");
+    if (has("head-q6")) cfg.core.head_q6 = as_bool("head-q6");
+    if (has("head-fp8")) cfg.core.head_fp8 = as_bool("head-fp8");
     if (has("fuse-db")) cfg.core.fuse_db = as_bool("fuse-db");
     if (has("head2")) cfg.core.head2 = as_bool("head2");
     if (has("draft-head")) cfg.core.draft_head = as_bool("draft-head");
@@ -557,6 +601,12 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("ingest-keep-gb")) cfg.core.ingest_keep_ram_gb = as_dbl("ingest-keep-gb");
     if (has("gpu-sample")) cfg.core.gpu_sample = as_bool("gpu-sample");
     if (has("mtp-spec")) cfg.core.mtp_spec = as_bool("mtp-spec");
+    if (has("mtp-experts")) cfg.core.mtp_experts = std::clamp(as_int("mtp-experts"), 16, 512);
+    if (has("mtp-bits")) {
+        int b = as_int("mtp-bits");
+        if (b == 2 || b == 4) cfg.core.mtp_bits = b;
+        else fprintf(stderr, "warning: ignoring invalid --mtp-bits=%d (must be 2 or 4)\n", b);
+    }
     if (has("slab-chunk")) cfg.core.slab_chunk = as_int("slab-chunk");
     if (has("gpu-experts")) cfg.core.gpu_experts = as_int("gpu-experts");
     if (has("handover-mb")) cfg.core.handover_mb = as_dbl("handover-mb");
@@ -613,192 +663,108 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("no-update-check")) cfg.updates.check_on_startup = false;
     if (has("extended-telemetry")) cfg.telemetry.extended = as_bool("extended-telemetry");
     if (has("stats-url")) cfg.telemetry.endpoint = str("stats-url");
+#ifdef NC_HIP
+    // Report the effective launch mode even when reusing a CUDA config.
+    cfg.core.graphs = false;
+#endif
 }
 
 std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_note) {
     auto b = [](bool v) { return v ? "true" : "false"; };
-    char buf[8192];
-    snprintf(buf, sizeof(buf),
-             "# NimbleChonk effective configuration%s\n"
-             "model:\n"
-             "  checkpoint: %s\n"
-             "  name: %s\n"
-             "  effort: %s\n"
-             "\n"
-             "memory:\n"
-             "  ram_limit_gib: %.1f\n"
-             "  ram_reserve_hard_gib: %.1f\n"
-             "  ram_reserve_soft_gib: %.1f\n"
-             "  vram_reserve_hard_mb: %.1f\n"
-             "  vram_reserve_soft_mb: %.1f\n"
-             "  vram_gb: %.1f\n"
-             "  max_ctx: %d\n"
-             "  kv_window: %d\n"
-             "  kv_sink: %d\n"
-             "  kv_fp8: %s\n"
-             "  kv_host_kv: %s\n"
-             "  iq_fp8: %s\n"
-             "  kv_grow: %s\n"
-             "  lock_memory: %s\n"
-             "\n"
-             "core:\n"
-             "  pack12: %s\n"
-             "  dense_fp8: %s\n"
-             "  gdp_nvfp4: %s\n"
-             "  head_q6: %s\n"
-             "  head_fp8: %s\n"
-             "  fuse_db: %s\n"
-             "  head2: %s\n"
-             "  draft_head: %s\n"
-             "  mtp_spec: %s\n"
-             "  mtp_experts: %d\n"
-             "  mtp_bits: %d\n"
-             "  ffn1: %s\n"
-             "  ffn_cols: %s\n"
-             "  graphs: %s\n"
-             "  bell: %s\n"
-             "  bell_limit_us: %d\n"
-             "  threads: %d\n"
-             "  cpu_hard_cap_pct: %d\n"
-             "  cpu_soft_cap_pct: %d\n"
-             "  thread_placement: %s\n"
-             "  emb_cache: %d\n"
-             "  mix0_cache: %d\n"
-             "  ingest_min_tokens: %d\n"
-             "  ingest_keep_ram_gb: %.1f\n"
-             "\n"
-             "platform:\n"
-             "  rt_io_thread: %s\n"
-             "\n"
-             "tiering:\n"
-             "  half_life_tokens: %.1f\n"
-             "  lookahead: %d\n"
-             "  lookahead_min_loads: %.1f\n"
-             "  rebalance_moves: %d\n"
-             "  rebalance_moves_starved: %d\n"
-             "  rebalance_starved_loads: %.1f\n"
-             "  promote_margin: %.1f\n"
-             "  demote: %s\n"
-             "  place_by: %s\n"
-             "  evict_by: %s\n"
-             "  ram_classes: %d\n"
-             "  miss_split: %d\n"
-             "  warm: %s\n"
-             "  topics: %s\n"
-             "  topics_any_ident: %s\n"
-             "  route_map: %s\n"
-             "  expfile2: %s\n"
-             "  usage_path: %s\n"
-             "  kernel_cache: %s\n"
-             "\n"
-             "radix:\n"
-             "  enabled: %s\n"
-             "  msg_continue: %s\n"
-             "  max_checkpoints: %d\n"
-             "  min_checkpoint_tokens: %d\n"
-             "  checkpoint_stride: %d\n"
-             "  disk_spillover: %s\n"
-             "  disk_cache_dir: %s\n"
-             "  disk_cache_max_gb: %.1f\n"
-             "  disk_min_tokens: %d\n"
-             "\n"
-             "server:\n"
-             "  host: %s\n"
-             "  port: %d\n"
-             "  default_max_tokens: %d\n"
-             "  web_dir: %s\n"
-             "\n"
-             "updates:\n"
-             "  auto_update: %s\n"
-             "  check_on_startup: %s\n"
-             "  repo: %s\n"
-             "\n"
-             "telemetry:\n"
-             "  offline: %s\n"
-             "  extended: %s\n"
-             "  endpoint: %s\n",
-             source_note.empty() ? "" : (" (" + source_note + ")").c_str(),
-             yaml_quote(c.model.checkpoint).c_str(),
-             yaml_quote(c.model.name).c_str(),
-             yaml_quote(c.model.effort).c_str(),
-             c.memory.ram_limit_gib,
-             c.memory.ram_reserve_hard_gib,
-             c.memory.ram_reserve_soft_gib,
-             c.memory.vram_reserve_hard_mb,
-             c.memory.vram_reserve_soft_mb,
-             c.memory.vram_gb,
-             c.memory.max_ctx,
-             c.memory.kv_window,
-             c.memory.kv_sink,
-             b(c.memory.kv_fp8),
-             b(c.memory.kv_host_kv),
-             b(c.memory.iq_fp8),
-             b(c.memory.kv_grow),
-             b(c.memory.lock_memory),
-             b(c.core.pack12),
-             b(c.core.dense_fp8),
-             b(c.core.gdp_nvfp4),
-             b(c.core.head_q6),
-             b(c.core.head_fp8),
-             b(c.core.fuse_db),
-             b(c.core.head2),
-             b(c.core.draft_head),
-             b(c.core.mtp_spec),
-             c.core.mtp_experts,
-             c.core.mtp_bits,
-             b(c.core.ffn1),
-             b(c.core.ffn_cols),
-             b(c.core.graphs),
-             b(c.core.bell),
-             c.core.bell_limit_us,
-             c.core.threads,
-             c.core.cpu_hard_cap_pct,
-             c.core.cpu_soft_cap_pct,
-             b(c.core.thread_placement),
-             c.core.emb_cache,
-             c.core.mix0_cache,
-             c.core.ingest_min_tokens,
-             c.core.ingest_keep_ram_gb,
-             b(c.platform.rt_io_thread),
-             c.tiering.half_life_tokens,
-             c.tiering.lookahead,
-             c.tiering.lookahead_min_loads,
-             c.tiering.rebalance_moves,
-             c.tiering.rebalance_moves_starved,
-             c.tiering.rebalance_starved_loads,
-             c.tiering.promote_margin,
-             yaml_quote(c.tiering.demote).c_str(),
-             yaml_quote(c.tiering.place_by).c_str(),
-             yaml_quote(c.tiering.evict_by).c_str(),
-             c.tiering.ram_classes,
-             c.tiering.miss_split,
-             b(c.tiering.warm),
-             yaml_quote(c.tiering.topics).c_str(),
-             b(c.tiering.topics_any_ident),
-             yaml_quote(c.tiering.route_map).c_str(),
-             yaml_quote(c.tiering.expfile2).c_str(),
-             yaml_quote(c.tiering.usage_path).c_str(),
-             yaml_quote(c.tiering.kernel_cache).c_str(),
-             b(c.radix.enabled),
-             b(c.radix.msg_continue),
-             c.radix.max_checkpoints,
-             c.radix.min_checkpoint_tokens,
-             c.radix.checkpoint_stride,
-             b(c.radix.disk_spillover),
-             yaml_quote(c.radix.disk_cache_dir).c_str(),
-             c.radix.disk_cache_max_gb,
-             c.radix.disk_min_tokens,
-             yaml_quote(c.server.host).c_str(),
-             c.server.port,
-             c.server.default_max_tokens,
-             yaml_quote(c.server.web_dir).c_str(),
-             b(c.updates.auto_update),
-             b(c.updates.check_on_startup),
-             yaml_quote(c.updates.repo).c_str(),
-             b(c.telemetry.offline),
-             b(c.telemetry.extended),
-             yaml_quote(c.telemetry.endpoint).c_str());
-    return buf;
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(1);
+    os << "# NimbleChonk effective configuration"
+       << (source_note.empty() ? "" : (" (" + source_note + ")")) << "\n"
+       << "model:\n"
+       << "  checkpoint: " << yaml_quote(c.model.checkpoint) << "\n"
+       << "  name: " << yaml_quote(c.model.name) << "\n"
+       << "  effort: " << yaml_quote(c.model.effort) << "\n\n"
+       << "memory:\n"
+       << "  ram_limit_gib: " << c.memory.ram_limit_gib << "\n"
+       << "  ram_reserve_hard_gib: " << c.memory.ram_reserve_hard_gib << "\n"
+       << "  ram_reserve_soft_gib: " << c.memory.ram_reserve_soft_gib << "\n"
+       << "  vram_reserve_hard_mb: " << c.memory.vram_reserve_hard_mb << "\n"
+       << "  vram_reserve_soft_mb: " << c.memory.vram_reserve_soft_mb << "\n"
+       << "  vram_gb: " << c.memory.vram_gb << "\n"
+       << "  max_ctx: " << c.memory.max_ctx << "\n"
+       << "  kv_window: " << c.memory.kv_window << "\n"
+       << "  kv_sink: " << c.memory.kv_sink << "\n"
+       << "  kv_fp8: " << b(c.memory.kv_fp8) << "\n"
+       << "  kv_host_kv: " << b(c.memory.kv_host_kv) << "\n"
+       << "  iq_fp8: " << b(c.memory.iq_fp8) << "\n"
+       << "  kv_grow: " << b(c.memory.kv_grow) << "\n"
+       << "  lock_memory: " << b(c.memory.lock_memory) << "\n\n"
+       << "core:\n"
+       << "  pack12: " << b(c.core.pack12) << "\n"
+       << "  dense_fp8: " << b(c.core.dense_fp8) << "\n"
+       << "  gdp_nvfp4: " << b(c.core.gdp_nvfp4) << "\n"
+       << "  head_q6: " << b(c.core.head_q6) << "\n"
+       << "  head_fp8: " << b(c.core.head_fp8) << "\n"
+       << "  fuse_db: " << b(c.core.fuse_db) << "\n"
+       << "  head2: " << b(c.core.head2) << "\n"
+       << "  draft_head: " << b(c.core.draft_head) << "\n"
+       << "  mtp_spec: " << b(c.core.mtp_spec) << "\n"
+       << "  mtp_experts: " << c.core.mtp_experts << "\n"
+       << "  mtp_bits: " << c.core.mtp_bits << "\n"
+       << "  ffn1: " << b(c.core.ffn1) << "\n"
+       << "  ffn_cols: " << b(c.core.ffn_cols) << "\n"
+       << "  graphs: " << b(c.core.graphs) << "\n"
+       << "  bell: " << b(c.core.bell) << "\n"
+       << "  bell_limit_us: " << c.core.bell_limit_us << "\n"
+       << "  threads: " << c.core.threads << "\n"
+       << "  cpu_hard_cap_pct: " << c.core.cpu_hard_cap_pct << "\n"
+       << "  cpu_soft_cap_pct: " << c.core.cpu_soft_cap_pct << "\n"
+       << "  thread_placement: " << b(c.core.thread_placement) << "\n"
+       << "  emb_cache: " << c.core.emb_cache << "\n"
+       << "  mix0_cache: " << c.core.mix0_cache << "\n"
+       << "  ingest_min_tokens: " << c.core.ingest_min_tokens << "\n"
+       << "  ingest_keep_ram_gb: " << c.core.ingest_keep_ram_gb << "\n\n"
+       << "platform:\n"
+       << "  rt_io_thread: " << b(c.platform.rt_io_thread) << "\n\n"
+       << "tiering:\n"
+       << "  half_life_tokens: " << c.tiering.half_life_tokens << "\n"
+       << "  lookahead: " << c.tiering.lookahead << "\n"
+       << "  lookahead_min_loads: " << c.tiering.lookahead_min_loads << "\n"
+       << "  rebalance_moves: " << c.tiering.rebalance_moves << "\n"
+       << "  rebalance_moves_starved: " << c.tiering.rebalance_moves_starved << "\n"
+       << "  rebalance_starved_loads: " << c.tiering.rebalance_starved_loads << "\n"
+       << "  promote_margin: " << c.tiering.promote_margin << "\n"
+       << "  demote: " << yaml_quote(c.tiering.demote) << "\n"
+       << "  place_by: " << yaml_quote(c.tiering.place_by) << "\n"
+       << "  evict_by: " << yaml_quote(c.tiering.evict_by) << "\n"
+       << "  ram_classes: " << c.tiering.ram_classes << "\n"
+       << "  miss_split: " << c.tiering.miss_split << "\n"
+       << "  warm: " << b(c.tiering.warm) << "\n"
+       << "  topics: " << yaml_quote(c.tiering.topics) << "\n"
+       << "  topics_any_ident: " << b(c.tiering.topics_any_ident) << "\n"
+       << "  route_map: " << yaml_quote(c.tiering.route_map) << "\n"
+       << "  expfile2: " << yaml_quote(c.tiering.expfile2) << "\n"
+       << "  usage_path: " << yaml_quote(c.tiering.usage_path) << "\n"
+       << "  kernel_cache: " << yaml_quote(c.tiering.kernel_cache) << "\n\n"
+       << "radix:\n"
+       << "  enabled: " << b(c.radix.enabled) << "\n"
+       << "  msg_continue: " << b(c.radix.msg_continue) << "\n"
+       << "  max_checkpoints: " << c.radix.max_checkpoints << "\n"
+       << "  min_checkpoint_tokens: " << c.radix.min_checkpoint_tokens << "\n"
+       << "  checkpoint_stride: " << c.radix.checkpoint_stride << "\n"
+       << "  disk_spillover: " << b(c.radix.disk_spillover) << "\n"
+       << "  disk_cache_dir: " << yaml_quote(c.radix.disk_cache_dir) << "\n"
+       << "  disk_cache_max_gb: " << c.radix.disk_cache_max_gb << "\n"
+       << "  disk_min_tokens: " << c.radix.disk_min_tokens << "\n\n"
+       << "server:\n"
+       << "  host: " << yaml_quote(c.server.host) << "\n"
+       << "  port: " << c.server.port << "\n"
+       << "  default_max_tokens: " << c.server.default_max_tokens << "\n"
+       << "  web_dir: " << yaml_quote(c.server.web_dir) << "\n\n"
+       << "updates:\n"
+       << "  auto_update: " << b(c.updates.auto_update) << "\n"
+       << "  check_on_startup: " << b(c.updates.check_on_startup) << "\n"
+       << "  repo: " << yaml_quote(c.updates.repo) << "\n\n"
+       << "telemetry:\n"
+       << "  offline: " << b(c.telemetry.offline) << "\n"
+       << "  extended: " << b(c.telemetry.extended) << "\n"
+       << "  endpoint: " << yaml_quote(c.telemetry.endpoint) << "\n";
+    return os.str();
 }
 
 } // namespace nc

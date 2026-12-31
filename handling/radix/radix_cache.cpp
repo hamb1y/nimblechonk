@@ -2,8 +2,8 @@
 // Turn-Level Rewind + Identity-Checked Ancestor-Superseding NVMe Spillover.
 #include "radix/radix_cache.h"
 
-#include <sys/stat.h>
-#include <unistd.h>
+#include <filesystem>
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,18 +32,10 @@ u64 hash_token_ids(const std::vector<int>& ids) {
 
 bool mkdir_p(const std::string& dir) {
     if (dir.empty()) return false;
-    std::string cur;
-    for (size_t i = 0; i < dir.size(); ++i) {
-        cur.push_back(dir[i]);
-        if (dir[i] == '/' || i + 1 == dir.size()) {
-            if (cur == "/") continue;
-            struct stat st{};
-            if (stat(cur.c_str(), &st) != 0) {
-                if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
-            }
-        }
-    }
-    return true;
+    std::error_code ec;
+    auto path = std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str()));
+    std::filesystem::create_directories(path, ec);
+    return !ec && std::filesystem::is_directory(path, ec);
 }
 
 std::string strip_json_ws_outside_quotes(const std::string& s) {
@@ -210,6 +202,12 @@ bool conv_matches_prefix(const SavedConv& sc, const std::vector<ChatMessage>& ms
 }
 
 } // namespace
+
+bool conv_matches_prefix_check(const SavedConv& sc, const std::vector<ChatMessage>& msgs,
+                               const std::string& effort, const std::string& tools_json,
+                               std::string* reason_out) {
+    return conv_matches_prefix(sc, msgs, effort, tools_json, reason_out);
+}
 
 bool same_tool_calls(const std::vector<ToolCall>& a, const std::vector<ToolCall>& b) {
     if (a.size() != b.size()) return false;
@@ -472,9 +470,10 @@ void RadixCache::load_disk_index() {
         ifs.read(reinterpret_cast<char*>(ids.data()), (std::streamsize)(n_tok * sizeof(int)));
         if (!ifs) { dirty = true; break; }
 
-        struct stat st{};
+        std::error_code ec;
         std::string p = entry_path(hash);
-        if (stat(p.c_str(), &st) != 0 || st.st_size <= 0) {
+        auto size = std::filesystem::file_size(std::filesystem::path(reinterpret_cast<const char8_t*>(p.c_str())), ec);
+        if (ec || !size) {
             dirty = true;
             continue;
         }
@@ -484,7 +483,7 @@ void RadixCache::load_disk_index() {
             SessionInfo sinfo{};
             std::string perr;
             if (!session_peek(p, &sinfo, &perr) || sinfo.identity != expected_id) {
-                (void)unlink(p.c_str());
+                (void)plat::remove_file(p);
                 dirty = true;
                 pruned_incompat++;
                 continue;
@@ -493,7 +492,7 @@ void RadixCache::load_disk_index() {
         DiskRadixEntry e;
         e.prefix_hash = hash;
         e.ids = std::move(ids);
-        e.bytes = (u64)st.st_size;
+        e.bytes = (u64)size;
         e.last_used = last_used;
         if (last_used > disk_clock_) disk_clock_ = last_used;
         disk_used_bytes_ += e.bytes;
@@ -584,7 +583,7 @@ void RadixCache::load_disk_index() {
         }
         if (superseded) {
             std::string p = entry_path(ei.prefix_hash);
-            (void)unlink(p.c_str());
+            (void)plat::remove_file(p);
             if (disk_used_bytes_ >= ei.bytes) disk_used_bytes_ -= ei.bytes;
             else disk_used_bytes_ = 0;
             disk_entries_.erase(disk_entries_.begin() + (ptrdiff_t)i);
@@ -623,9 +622,9 @@ void RadixCache::save_disk_index() const {
     ofs.flush();
     ofs.close();
     if (ofs) {
-        (void)rename(tmp.c_str(), dst.c_str());
+        (void)plat::replace_file(tmp, dst);
     } else {
-        (void)unlink(tmp.c_str());
+        (void)plat::remove_file(tmp);
     }
 
     // Persist sidecar conv.bin so nvme-msg-continue restores across server restarts
@@ -668,8 +667,8 @@ void RadixCache::save_disk_index() const {
         }
         cfs.flush();
         cfs.close();
-        if (cfs) (void)rename(ctmp.c_str(), cdst.c_str());
-        else (void)unlink(ctmp.c_str());
+        if (cfs) (void)plat::replace_file(ctmp, cdst);
+        else (void)plat::remove_file(ctmp);
     }
 }
 
@@ -686,7 +685,7 @@ void RadixCache::enforce_disk_budget() {
             if (disk_entries_[i].last_used < disk_entries_[oldest].last_used) oldest = i;
         }
         std::string p = entry_path(disk_entries_[oldest].prefix_hash);
-        (void)unlink(p.c_str());
+        (void)plat::remove_file(p);
         if (disk_used_bytes_ >= disk_entries_[oldest].bytes) disk_used_bytes_ -= disk_entries_[oldest].bytes;
         else disk_used_bytes_ = 0;
         disk_entries_.erase(disk_entries_.begin() + (ptrdiff_t)oldest);
@@ -697,7 +696,7 @@ void RadixCache::enforce_disk_budget() {
 
 bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
     if (!opts.enabled || !opts.disk_spillover || disk_dir_.empty() || !ck_) return false;
-    if (chat_has_images(last_conv.msgs)) return false;
+    if (kv_has_images || chat_has_images(last_conv.msgs)) return false;
     if ((int)kv_ids.size() < std::max(1, opts.disk_min_tokens)) return false;
     if ((int)kv_ids.size() != eng.pos()) return false;
 
@@ -750,7 +749,7 @@ bool RadixCache::spill_live_to_disk(Engine& eng, std::string* note_out) {
         if (drop) {
             if (e.prefix_hash != hash) {
                 std::string old_p = entry_path(e.prefix_hash);
-                (void)unlink(old_p.c_str());
+                (void)plat::remove_file(old_p);
                 superseded++;
             }
             if (disk_used_bytes_ >= e.bytes) disk_used_bytes_ -= e.bytes;
@@ -790,6 +789,13 @@ bool RadixCache::restore_disk_entry(Engine& eng, u64 target_hash,
                                     bool restore_conv_tail, const Tekken* tok, int eos_id,
                                     const std::vector<ChatMessage>* msgs,
                                     std::vector<int>* ids_out, size_t* common_out) {
+    // Protect target_hash from LRU eviction if spilling live KV hits the disk budget!
+    for (auto& de : disk_entries_) {
+        if (de.prefix_hash == target_hash) {
+            de.last_used = ++disk_clock_;
+            break;
+        }
+    }
     if ((int)kv_ids.size() >= opts.disk_min_tokens && (int)kv_ids.size() == eng.pos()) {
         spill_live_to_disk(eng);
     }
@@ -812,6 +818,7 @@ bool RadixCache::restore_disk_entry(Engine& eng, u64 target_hash,
         eng.restore_pos(meta.pos);
         if (eng.kv_stats().handovers == ho0) eng.regrow_slab();
         kv_ids = disk_entries_[(size_t)idx].ids;
+        kv_has_images = false;
         recent_convs_.clear();
         const size_t first_tail = disk_entries_[(size_t)idx].has_conv
                                       ? (disk_entries_[(size_t)idx].conv.msgs.size() + 1)
@@ -840,7 +847,7 @@ bool RadixCache::restore_disk_entry(Engine& eng, u64 target_hash,
     // errors; ONLY call clear() if session_load explicitly reports that GPU state was reset!
     fprintf(stderr, "radix: nvme load failed (%s) — removing entry %016llx\n",
             err.c_str(), (unsigned long long)target_hash);
-    (void)unlink(p.c_str());
+    (void)plat::remove_file(p);
     if (disk_used_bytes_ >= disk_entries_[(size_t)idx].bytes)
         disk_used_bytes_ -= disk_entries_[(size_t)idx].bytes;
     else
@@ -942,9 +949,27 @@ size_t RadixCache::evict_ram_checkpoints(size_t keep_count, bool keep_root_only)
     return evicted;
 }
 
+void RadixCache::on_kv_compacted(int sink_len) {
+    const size_t keep_depth = sink_len > 0 ? (size_t)sink_len : 0;
+    std::vector<RadixNode*> nodes;
+    trie_collect_stateful_mut(root_.get(), nodes);
+    bool pruned = false;
+    for (RadixNode* n : nodes) {
+        if (n->depth > keep_depth) {
+            n->state.clear();
+            n->state.shrink_to_fit();
+            pruned = true;
+        }
+    }
+    if (pruned) trie_compact_children(root_.get());
+    recent_convs_.clear();
+    last_conv.eos = false;
+}
+
 void RadixCache::clear(Engine* eng) {
     if (eng) eng->reset();
     kv_ids.clear();
+    kv_has_images = false;
     root_ = std::make_unique<RadixNode>();
     recent_convs_.clear();
     last_conv.eos = false;
@@ -957,7 +982,7 @@ bool RadixCache::extends_last_conv(const Engine& eng, const std::vector<ChatMess
     return conv_matches_prefix(last_conv, msgs, effort, tools_json);
 }
 
-void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label) {
+void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label, bool force) {
     if (!opts.enabled || opts.max_checkpoints <= 0) return;
     if ((int)kv_ids.size() < opts.min_checkpoint_tokens || (int)kv_ids.size() != eng.pos()) return;
 
@@ -968,8 +993,8 @@ void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label
             if (!preferred_label.empty() && preferred_label == "root") deepest->label = "root";
             return;
         }
-        // Always allow saving right before generation (or explicit "root"), only throttle closely-spaced duplicates
-        if (preferred_label != "root" &&
+        // Always allow saving forced pre-generation turn anchors or explicit "root"; throttle only closely-spaced unforced saves.
+        if (!force && preferred_label != "root" &&
             kv_ids.size() < deepest->depth + (size_t)std::max(1, opts.checkpoint_stride)) {
             return;
         }
@@ -993,10 +1018,39 @@ void RadixCache::save_checkpoint(Engine& eng, const std::string& preferred_label
     }
 }
 
+void RadixCache::test_insert_checkpoint(const std::vector<int>& ids, const std::string& label, size_t dummy_floats) {
+    if (!opts.enabled || opts.max_checkpoints <= 0) return;
+    if ((int)stateful_node_count() >= opts.max_checkpoints) {
+        evict_ram_checkpoints((size_t)(opts.max_checkpoints - 1), false);
+    }
+    RadixNode* node = trie_insert_path(ids);
+    node->state.assign(std::max<size_t>(1, dummy_floats), 1.0f);
+    node->hits = 0;
+    node->last_used = ++ckpt_clock;
+    node->label = label;
+}
+
+size_t RadixCache::test_find_deepest_depth(const std::vector<int>& ids, size_t max_depth) const {
+    RadixNode* n = trie_find_deepest_state(ids, max_depth);
+    return n ? n->depth : 0;
+}
+
 size_t RadixCache::resolve_prefix_ids(Engine& eng,
                                       const std::vector<int>& ids, bool reuse_kv,
-                                      std::string& mode_out) {
-    if (!reuse_kv || !opts.enabled || ids.empty()) {
+                                      std::string& mode_out, bool allow_full_match) {
+    if (ids.empty()) {
+        clear(&eng);
+        mode_out = "cold-reset";
+        last_mode = mode_out;
+        return 0;
+    }
+    // Never destroy live KV cache on a prompt that cannot fit in max_ctx!
+    if (!allow_full_match && (int)ids.size() >= eng.options().max_ctx) {
+        mode_out = "overflow";
+        last_mode = mode_out;
+        return 0;
+    }
+    if (!reuse_kv || !opts.enabled) {
         clear(&eng);
         mode_out = "cold-reset";
         last_mode = mode_out;
@@ -1009,8 +1063,8 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng,
     if (live_valid) {
         const size_t lim = std::min(kv_ids.size(), ids.size());
         while (live_common < lim && kv_ids[live_common] == ids[live_common]) live_common++;
-        if (live_common == ids.size()) live_common = ids.size() - 1;
-        // Tier 2: exact live prefix (live KV is a strict prefix of incoming prompt)
+        if (!allow_full_match && live_common == ids.size()) live_common = ids.size() - 1;
+        // Tier 2: exact live prefix (live KV is a prefix of incoming prompt)
         if (live_common > 0 && live_common == kv_ids.size()) {
             mode_out = "exact-prefix";
             last_mode = mode_out;
@@ -1019,18 +1073,21 @@ size_t RadixCache::resolve_prefix_ids(Engine& eng,
     }
 
     // 2. Find best live RAM Radix Trie node along live_common
-    const size_t max_rewind = std::min(live_common, ids.size() > 0 ? ids.size() - 1 : 0);
+    const size_t max_rewind = allow_full_match
+                                  ? live_common
+                                  : std::min(live_common, ids.size() > 0 ? ids.size() - 1 : 0);
     RadixNode* best_ram = (max_rewind > 0) ? trie_find_deepest_state(ids, max_rewind) : nullptr;
     const size_t best_ram_depth = best_ram ? best_ram->depth : 0;
 
     // 3. Find best NVMe token-ID prefix match (Tier 3.5) — only beats RAM if strictly deeper!
     int best_disk = -1;
     size_t best_dlen = 0;
+    const size_t max_disk_len = allow_full_match ? ids.size() : (ids.size() > 0 ? ids.size() - 1 : 0);
     if (opts.disk_spillover && !disk_dir_.empty() && !disk_entries_.empty() && ck_) {
         for (size_t i = 0; i < disk_entries_.size(); ++i) {
             const auto& de = disk_entries_[i];
             size_t dlen = de.ids.size();
-            if (dlen > best_ram_depth && dlen < ids.size() &&
+            if (dlen > best_ram_depth && dlen <= max_disk_len &&
                 dlen <= (size_t)eng.options().max_ctx && dlen > best_dlen) {
                 if (std::equal(de.ids.begin(), de.ids.end(), ids.begin())) {
                     best_dlen = dlen;
@@ -1095,6 +1152,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
     turn_seq++;
     last_miss_reason_.clear();
     std::vector<int> ids;
+    const size_t max_ctx = (size_t)std::max(1, eng.options().max_ctx);
 
     // Tier 1: Live message-level continuation (0 ms, 100% cached)
     if (opts.enabled && opts.msg_continue && !kv_ids.empty() && (int)kv_ids.size() == eng.pos()) {
@@ -1103,6 +1161,13 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
             ids = kv_ids;
             ids.push_back(eos_id);
             render_messages_tail(tok, msgs, last_conv.msgs.size() + 1, ids);
+            if (!msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, ids);
+            if (ids.size() >= max_ctx) {
+                common_out = 0;
+                mode_out = "overflow";
+                last_mode = mode_out;
+                return ids;
+            }
             common_out = kv_ids.size();
             mode_out = "msg-continue";
             last_mode = mode_out;
@@ -1114,17 +1179,31 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
 
     // Tier 1.25: Live Turn-Level Radix Rewind!
     // Handles unknown-tool-name rewrites by harnesses (e.g. websearch->web), assistant edits,
-    // or multi-turn retries WITHOUT losing earlier [THINK] alignment or cold-resetting 130K+ tokens!
+    // or multi-turn retries (including after max_tokens/stop) WITHOUT losing earlier [THINK] alignment!
     if (opts.enabled && opts.msg_continue && !kv_ids.empty() && (int)kv_ids.size() == eng.pos() &&
         !recent_convs_.empty()) {
         for (size_t ri = recent_convs_.size(); ri-- > 0;) {
             const SavedConv& sc = recent_convs_[ri];
             if (sc.pre_gen_pos == 0 || sc.pre_gen_pos > kv_ids.size()) continue;
             if (effort != sc.effort || tools_json != sc.tools_json) continue;
-            if (msgs.size() <= sc.msgs.size()) continue;
+            if (msgs.size() < sc.msgs.size()) continue;
             if (!same_message_prefix(sc.msgs, msgs, sc.msgs.size())) continue;
             RadixNode* anchor = trie_find_exact_state(kv_ids, sc.pre_gen_pos);
             if (!anchor) continue;
+
+            std::vector<int> tail;
+            if (sc.pre_gen_last_tok >= 0) tail.push_back(sc.pre_gen_last_tok);
+            render_messages_tail(tok, msgs, sc.msgs.size(), tail);
+            if (msgs.size() > sc.msgs.size() && !msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, tail);
+            if (tail.empty()) continue;
+            if (anchor->depth + tail.size() >= max_ctx) {
+                trie_reconstruct_ids(anchor, ids);
+                ids.insert(ids.end(), tail.begin(), tail.end());
+                common_out = 0;
+                mode_out = "overflow";
+                last_mode = mode_out;
+                return ids;
+            }
 
             // Rewind ONLY to the pre-generation checkpoint of turn `ri`, preserving all earlier KV & [THINK]!
             eng.rewind(anchor->state, (int)anchor->depth);
@@ -1133,24 +1212,28 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
             anchor->last_used = ++ckpt_clock;
 
             ids = kv_ids;
-            render_messages_tail(tok, msgs, sc.msgs.size(), ids);
-            if (ids.size() > kv_ids.size()) {
-                recent_convs_.resize(ri);
-                common_out = kv_ids.size();
-                mode_out = "radix-turn-rewind";
-                last_mode = mode_out;
-                last_conv.eos = false;
-                if (!last_miss_reason_.empty()) {
-                    fprintf(stderr, "radix: msg-continue miss (%s) -> radix-turn-rewind %zu/%zu tok\n",
-                            last_miss_reason_.c_str(), common_out, ids.size());
-                }
-                return ids;
+            ids.insert(ids.end(), tail.begin(), tail.end());
+            recent_convs_.resize(ri);
+            common_out = kv_ids.size();
+            mode_out = "radix-turn-rewind";
+            last_mode = mode_out;
+            last_conv.eos = false;
+            if (!last_miss_reason_.empty()) {
+                fprintf(stderr, "radix: msg-continue miss (%s) -> radix-turn-rewind %zu/%zu tok\n",
+                        last_miss_reason_.c_str(), common_out, ids.size());
             }
+            return ids;
         }
     }
 
     // Build full token-ID prompt so we can compare live RAM Trie depth vs NVMe depth fairly!
     ids = build_prompt(tok, msgs, effort, tools_json);
+    if (ids.size() >= max_ctx) {
+        common_out = 0;
+        mode_out = "overflow";
+        last_mode = mode_out;
+        return ids;
+    }
 
     // Compute best live RAM match depth (Tier 2 exact-prefix or Tier 3 radix-rewind)
     size_t best_live_depth = 0;
@@ -1176,7 +1259,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
         size_t best_dlen = best_live_depth;
         for (size_t i = 0; i < disk_entries_.size(); ++i) {
             const auto& de = disk_entries_[i];
-            if (!de.has_conv || de.ids.empty() || de.ids.size() > (size_t)eng.options().max_ctx) continue;
+            if (!de.has_conv || de.ids.empty() || de.ids.size() + 1 >= max_ctx) continue;
             if (de.ids.size() > best_dlen && conv_matches_prefix(de.conv, msgs, effort, tools_json)) {
                 best_dlen = de.ids.size();
                 best_disk = (int)i;
@@ -1187,6 +1270,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, const Tekken& tok, int eo
             std::vector<int> nvme_ids;
             size_t nvme_common = 0;
             if (restore_disk_entry(eng, target_hash, true, &tok, eos_id, &msgs, &nvme_ids, &nvme_common)) {
+                if (!msgs.empty() && msgs.back().role != "assistant") chat_append_no_think(tok, effort, nvme_ids);
                 common_out = nvme_common;
                 mode_out = "nvme-msg-continue";
                 last_mode = mode_out;
@@ -1210,31 +1294,39 @@ void RadixCache::record_turn(const Engine& eng, const std::vector<ChatMessage>& 
                              const std::string& effort, const std::string& tools_json,
                              const std::string& content, const std::string& reasoning,
                              const std::vector<ToolCall>& calls, bool hit_eos,
-                             size_t pre_gen_pos) {
-    if (hit_eos && (int)kv_ids.size() == eng.pos()) {
-        SavedConv sc;
-        sc.msgs = msgs;
-        for (auto& m : sc.msgs)
-            for (auto& p : m.parts)
-                if (p.kind == ContentPart::IMAGE) { p.image.clear(); p.image.shrink_to_fit(); }
-        sc.effort = effort;
-        sc.tools_json = tools_json;
-        sc.content = content;
-        sc.reasoning = reasoning;
-        sc.calls = calls;
-        sc.pre_gen_pos = pre_gen_pos;
-        sc.eos = true;
-        last_conv = sc;
+                             size_t pre_gen_pos, int pre_gen_last_tok) {
+    if ((int)kv_ids.size() != eng.pos()) return;
 
-        if (pre_gen_pos > 0 && !chat_has_images(msgs)) {
-            while (!recent_convs_.empty() && recent_convs_.back().pre_gen_pos >= pre_gen_pos) {
-                recent_convs_.pop_back();
-            }
-            recent_convs_.push_back(std::move(sc));
-            constexpr size_t kMaxRecentConvs = 8;
-            if (recent_convs_.size() > kMaxRecentConvs) {
-                recent_convs_.erase(recent_convs_.begin());
-            }
+    SavedConv sc;
+    sc.msgs = msgs;
+    for (auto& m : sc.msgs)
+        for (auto& p : m.parts)
+            if (p.kind == ContentPart::IMAGE) { p.image.clear(); p.image.shrink_to_fit(); }
+    sc.effort = effort;
+    sc.tools_json = tools_json;
+    sc.content = content;
+    sc.reasoning = reasoning;
+    sc.calls = calls;
+    sc.pre_gen_pos = pre_gen_pos;
+    sc.pre_gen_last_tok = pre_gen_last_tok;
+    sc.eos = hit_eos;
+
+    if (hit_eos) {
+        last_conv = sc;
+    } else {
+        last_conv.eos = false;
+    }
+
+    // Always record pre_gen_pos in recent_convs_ (even on max_tokens/stop) so the very next retry
+    // or continuation can hit radix-turn-rewind without losing earlier [THINK] alignment!
+    if (pre_gen_pos > 0 && !chat_has_images(msgs)) {
+        while (!recent_convs_.empty() && recent_convs_.back().pre_gen_pos >= pre_gen_pos) {
+            recent_convs_.pop_back();
+        }
+        recent_convs_.push_back(std::move(sc));
+        constexpr size_t kMaxRecentConvs = 8;
+        if (recent_convs_.size() > kMaxRecentConvs) {
+            recent_convs_.erase(recent_convs_.begin());
         }
     }
 }

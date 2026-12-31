@@ -1,6 +1,9 @@
 // base.h — shared primitives for the ChonkStream engine. Header-only, no dependencies beyond libc/libc++.
 // Number formats here are normative for the whole engine (see docs/spec/01-checkpoint-and-quant-formats.md).
 #pragma once
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdarg>

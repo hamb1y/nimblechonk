@@ -2,6 +2,7 @@
 #include "linear.h"
 #include "mix11.h"
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <thread>
 #include "platform/dl.h"
@@ -33,8 +34,13 @@ const char* MV_SRC = R"KS(
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
+#ifdef NC_HIP
+__device__ __forceinline__ u64 mv_ef_pol() { return 0; }
+__device__ __forceinline__ uint4 mv_ld4_ef(const uint4* q, u64) { return *q; }
+#else
 __device__ __forceinline__ u64 mv_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
 __device__ __forceinline__ uint4 mv_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
+#endif
 
 // 2^(s-127) as the product of two NORMAL floats: exact for every byte 0..255 (2^-127 and 2^128 are not normal floats)
 __device__ __forceinline__ float sc1(u32 s) { return __uint_as_float(((s >> 1) + 64u) << 23); }
@@ -51,12 +57,18 @@ __device__ __forceinline__ u32 e4m3_to_f16_sw(u32 b) {
     return s | ((e + 8u) << 10) | (m << 7);
 }
 __device__ __forceinline__ u32 e4m3x2_f16x2(u32 pair16) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u32 h2; asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((unsigned short)pair16)); return h2;
 #else
     return e4m3_to_f16_sw(pair16 & 0xFFu) | (e4m3_to_f16_sw((pair16 >> 8) & 0xFFu) << 16);
 #endif
 }
+#ifdef NC_HIP
+__device__ __forceinline__ u32 f32x2_f16x2(float a, float b) { return nc_float2_half2(a, b); }
+__device__ __forceinline__ u32 hfma2(u32 a, u32 b, u32 c) { return nc_hfma2(a, b, c); }
+__device__ __forceinline__ u32 hadd2(u32 a, u32 b) { return nc_hadd2(a, b); }
+__device__ __forceinline__ float h2_sum_f32(u32 h2) { return nc_half_float((unsigned short)h2) + nc_half_float((unsigned short)(h2 >> 16)); }
+#else
 __device__ __forceinline__ u32 f32x2_f16x2(float a, float b) { u32 h2; asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(a), "f"(b)); return h2; }
 __device__ __forceinline__ u32 hfma2(u32 a, u32 b, u32 c) { u32 d; asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d; }
 __device__ __forceinline__ u32 hadd2(u32 a, u32 b) { u32 d; asm("add.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b)); return d; }
@@ -66,6 +78,7 @@ __device__ __forceinline__ float h2_sum_f32(u32 h2) {
     asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"((unsigned short)(h2 >> 16)));
     return f0 + f1;
 }
+#endif
 
 #if KIND == 0
 #define NLD 2      // 128-bit loads per thread per row (1024B/warp 100% coalesced!)
@@ -227,10 +240,6 @@ extern "C" __global__ void mv(const unsigned char* __restrict__ W, const unsigne
 // the first column segment does that (FIRST), so a row split in segments counts them once.
 const char* MVP_SRC = R"KS(
 typedef unsigned int u32;
-typedef unsigned long long u64;
-
-__device__ __forceinline__ u64 mv_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
-__device__ __forceinline__ uint4 mv_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
 template <int I> __device__ __forceinline__ u32 smb(u32 mw) { return __byte_perm(mw, 0u, 0x44u | (I << 8) | (I << 12)) & 0x807F0000u; }
 template <int P> __device__ __forceinline__ u32 dsh(u32 nw) {
     if constexpr (P <= 5) return (nw << (23 - 4 * P)) & 0x07800000u;
@@ -256,7 +265,7 @@ extern "C" __global__ void mvp(const unsigned char* __restrict__ W, const u32* _
     const size_t cols = (size_t)nbt * 32;
     const bool active = tid < nb;
     const size_t tb = (size_t)tb0 + tid;
-#if L2PRE
+#if L2PRE && !defined(NC_HIP)
     if (active) {                                      // the first row of this thread block; loads only
         const size_t off = (size_t)(blockIdx.x * R) * (size_t)rb;
         asm volatile("prefetch.global.L2 [%0];" :: "l"(W + 32 * tb + off));
@@ -550,9 +559,20 @@ const char* FFN1_SRC = R"KS(
 typedef unsigned int u32;
 typedef unsigned long long u64;
 
-__device__ __forceinline__ u64 mv_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
-__device__ __forceinline__ uint4 mv_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
-typedef unsigned long long u64;
+template <class T> __device__ __forceinline__ T ffn_load(const T* p) {
+#ifdef NC_HIP
+    return *p;
+#else
+    return __ldcg(p);
+#endif
+}
+__device__ __forceinline__ u32 ffn_done(const u32* p) {
+#ifdef NC_HIP
+    return nc_load_acquire(p);
+#else
+    return *(const volatile u32*)p;
+#endif
+}
 __device__ __forceinline__ float sc1(u32 s) { return __uint_as_float(((s >> 1) + 64u) << 23); }
 __device__ __forceinline__ float sc2(u32 s) { return __uint_as_float(((s - (s >> 1)) + 63u) << 23); }
 __device__ __forceinline__ float dec(u32 w, int k) {
@@ -658,7 +678,7 @@ extern "C" __global__ void __launch_bounds__(256, MINB) ffn1(
                     }
             __threadfence();
             __syncwarp();
-#if W2PRE
+#if W2PRE && !defined(NC_HIP)
             // the warp that completes a block of 32 hidden units prefetches the columns of W2 that phase 2 will read
             // (hidden value not +0) and the block's scale bytes
             {
@@ -687,8 +707,8 @@ extern "C" __global__ void __launch_bounds__(256, MINB) ffn1(
                 for (int i = 0; i < LPS; ++i) {
                     const int b = 32 * g + (int)(__brev((unsigned)(LPS * q + i)) >> 27);
                     if (b >= nb2) continue;
-                    volatile u32* dp = &ctr[CTR_D + b];
-                    for (u32 n = 0; *dp < need; ++n) {
+                    const u32* dp = &ctr[CTR_D + b];
+                    for (u32 n = 0; ffn_done(dp) < need; ++n) {
                         if (n > (1u << 20)) { atomicAdd(&ctr[CTR_ERR], 1u); break; }
                         __nanosleep(32);
                     }
@@ -703,7 +723,7 @@ extern "C" __global__ void __launch_bounds__(256, MINB) ffn1(
 #pragma unroll
                 for (int i = 0; i < LPS; ++i) {
                     const int b = 32 * g + (int)(__brev((unsigned)(LPS * q + i)) >> 27);
-                    hv[i] = b < nb2 ? __ldcg(tmp + (size_t)bb * H + 32 * (size_t)b + lane) : 0.f;
+                    hv[i] = b < nb2 ? ffn_load(tmp + (size_t)bb * H + 32 * (size_t)b + lane) : 0.f;
                     const u32 hb = __float_as_uint(hv[i]);
                     const bool nz = (fault & 3) == 1 ? (hb & 0x7F800000u) != 0u : hb != 0u;   // fault 1 (tests): denormals skipped too
                     m[i] = (fault & 16) && b < nb2 ? FULL : __ballot_sync(FULL, nz);           // fault 16 (timing only): every column
@@ -791,7 +811,7 @@ extern "C" __global__ void __launch_bounds__(256, MINB) ffn1(
                     for (int e4 = 0; e4 < RPL; ++e4) {       // one output row at a time: NQ registers
                         float a[NQ];
 #pragma unroll
-                        for (int l = 0; l < NQ; ++l) a[l] = __ldcg(P + (((size_t)g * NQ + l) * NBATCH + bb) * D + r + e4);
+                        for (int l = 0; l < NQ; ++l) a[l] = ffn_load(P + (((size_t)g * NQ + l) * NBATCH + bb) * D + r + e4);
 #pragma unroll
                         for (int w = 1; w < NQ; w <<= 1)
 #pragma unroll
@@ -817,7 +837,7 @@ extern "C" __global__ void __launch_bounds__(256, MINB) ffn1(
                         const int g1 = min(nw2, g0 + segg);
                         for (int gg = g0; gg < g1; ++gg) {
                             const int ga = (fault & 3) == 2 ? g1 - 1 - (gg - g0) : gg;      // fault 2 (tests): reversed
-                            const float4 v = __ldcg((const float4*)(G + ((size_t)ga * NBATCH + bb) * D + r + e4));
+                            const float4 v = ffn_load((const float4*)(G + ((size_t)ga * NBATCH + bb) * D + r + e4));
                             tt[0] = __fadd_rn(tt[0], v.x); tt[1] = __fadd_rn(tt[1], v.y); tt[2] = __fadd_rn(tt[2], v.z); tt[3] = __fadd_rn(tt[3], v.w);
                         }
 #pragma unroll
@@ -870,10 +890,6 @@ extern "C" __global__ void colrows(const unsigned char* __restrict__ src, unsign
 //   the groups meet in global memory, and the last block of a row chunk adds them.
 const char* FCOL_SRC = R"KS(
 typedef unsigned int u32;
-typedef unsigned long long u64;
-
-__device__ __forceinline__ u64 mv_ef_pol() { u64 p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
-__device__ __forceinline__ uint4 mv_ld4_ef(const void* q, u64 p) { uint4 v; asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p)); return v; }
 #define FULL 0xffffffffu
 #define NW (SPLIT ? 8 : 32)
 #define RBC (32 * RL)
@@ -993,7 +1009,11 @@ extern "C" __global__ void __launch_bounds__(NW * 32) fcol(const unsigned char* 
 #pragma unroll 1
     for (int t = tid; t < NBATCH * RBC; t += NW * 32) {
         const int i = t % RBC, bb = t / RBC;
+#ifdef NC_HIP
+#define GROUP(gg) G[((size_t)(gg) * NBATCH + bb) * D + r0 + i]
+#else
 #define GROUP(gg) __ldcg(G + ((size_t)(gg) * NBATCH + bb) * D + r0 + i)
+#endif
 #else
     __shared__ float gs[NBATCH][NG][RBC];                   // the groups
     const int chunk = blockIdx.x, r0 = chunk * RBC;
@@ -1029,10 +1049,11 @@ extern "C" __global__ void __launch_bounds__(NW * 32) fcol(const unsigned char* 
 )KS";
 
 // ------------------------------------------------------------------------------------------------ kernel caches
-// cuda.h has no accessor for function attributes; the driver is already loaded by gpu::init(), so ask it directly.
-// Attribute 0 = CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK ("beyond which a launch of the function would fail": it
-// accounts for the registers the compiled kernel uses), 4 = CU_FUNC_ATTRIBUTE_NUM_REGS.
+// Both drivers use attribute 0 for max threads per block and 4 for registers per thread.
 int func_attr(Fn f, int attr) {
+#ifdef NC_HIP
+    return hip_function_attr(f, attr);
+#else
     typedef int(NC_STDCALL* GetAttr)(int*, int, void*);
     static GetAttr get = nullptr;
     if (!get) {
@@ -1045,6 +1066,7 @@ int func_attr(Fn f, int attr) {
     const int r = get(&v, attr, f);
     if (r) die("linear: cuFuncGetAttribute(%d) failed with CUDA error %d", attr, r);
     return v;
+#endif
 }
 struct KFn { Fn f = nullptr; int max_threads = 0, regs = 0; };
 KFn make_kfn(Module* m, const char* entry) {
@@ -1063,6 +1085,11 @@ const DevInfo& dev_info() {
     static bool done = false;
     if (!done) {
         done = true;
+#ifdef NC_HIP
+        d.n_sm = sm_count();
+        d.regs_per_sm = hip_regs_per_block();
+        d.threads_per_sm = hip_threads_per_cu();
+#else
         typedef int(NC_STDCALL* DevGet)(int*, int);
         typedef int(NC_STDCALL* DevAttr)(int*, int, int);
         plat::LibHandle h = plat::dl_open("nvcuda");
@@ -1073,6 +1100,7 @@ const DevInfo& dev_info() {
             if (da(&v, 16 /*CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT*/, dev) == 0 && v >= 1 && v <= 4096) d.n_sm = v;
             if (da(&v, 12 /*CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK*/, dev) == 0 && v >= 8192) d.regs_per_sm = v;
         }
+#endif
     }
     return d;
 }
@@ -1491,9 +1519,13 @@ __device__ __forceinline__ float e4m3_to_f32_dev(u32 b) {
 }
 
 __device__ __forceinline__ float fp16_to_f32_dev(u16 h) {
+#ifdef NC_HIP
+    return nc_half_float(h);
+#else
     float f;
     asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
     return f;
+#endif
 }
 
 __device__ __forceinline__ u16 f32_to_bf16_dev(float v) {
@@ -1523,7 +1555,7 @@ __device__ __forceinline__ u8 f32_to_e4m3_sw(float v) {
 }
 
 __device__ __forceinline__ u16 f32x2_to_e4m3x2_dev(float a, float b) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     u16 out;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
     return out;
@@ -1551,6 +1583,10 @@ __device__ __forceinline__ float dec_e2m1_plain(u32 w, int k) {
     return dec_e2m1_s(w, k) * 8.5070591730234615865843651857942e37f; // * 2^126
 }
 
+#ifdef NC_HIP
+__device__ __forceinline__ u64 qr_ef_pol() { return 0; }
+__device__ __forceinline__ uint4 qr_ld4_ef(const void* q, u64) { return *(const uint4*)q; }
+#else
 __device__ __forceinline__ u64 qr_ef_pol() {
     u64 p;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
@@ -1561,6 +1597,7 @@ __device__ __forceinline__ uint4 qr_ld4_ef(const void* q, u64 p) {
     asm("ld.global.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q), "l"(p));
     return v;
 }
+#endif
 
 __device__ __forceinline__ float dot_q6_grp(u32 pk24, float4 xv) {
     float q0 = (float)((int)(pk24 & 63u) - 32);
@@ -1731,7 +1768,7 @@ __device__ void mv_nvfp4_core(const u8* __restrict__ W, const u8* __restrict__ S
 }
 
 __device__ __forceinline__ uint2 qr_ld2_ef(const uint2* p, u64 pol) {
-#if __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint2 v;
     asm("ld.global.L2::cache_hint.v2.b32 {%0,%1}, [%2], %3;"
         : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol));
@@ -1768,7 +1805,7 @@ __device__ void mv_q6_core(const u8* __restrict__ W, const u16* __restrict__ S, 
     const size_t row_w = (size_t)cols * 3u / 4u;
     const size_t row_s = (size_t)(cols >> 5);
     u64 pol = 0;
-#if __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
 #endif
 
@@ -2560,7 +2597,7 @@ void ffn_s(const Mat& W1, const Mat& W2, dptr x, dptr tmp, dptr y, int B, f32 cl
     ffn1_part(pbytes);
     const DevInfo& dv = dev_info();
     int bps = linear_tune.ffn1_blocks_per_sm;
-    if (bps <= 0) bps = std::max(1, std::min(1536 / NT, 65536 / std::max(1, (k.regs + 7) / 8 * 8 * NT)));
+    if (bps <= 0) bps = std::max(1, std::min(dv.threads_per_sm / NT, dv.regs_per_sm / std::max(1, (k.regs + 7) / 8 * 8 * NT)));
     const int warps = NT / 32;
     const int G = std::max(1, std::min((n1 + n2 + warps - 1) / warps, dv.n_sm * bps));
     dptr w1 = W1.w, s1 = W1.s, wt = W2.w, st = W2.s, P = g_ffn1_part, Gp = g_ffn1_part + (dptr)(pfl * 4), ctr = g_ffn1_ctr;

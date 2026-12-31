@@ -11,7 +11,7 @@ namespace {
 
 using ek::NB1;
 
-#define NC_INL inline __attribute__((always_inline))
+#define NC_INL NC_FORCE_INLINE
 
 NC_INL __m512i sel(__m512i mask, __m512i a, __m512i b) { return _mm512_ternarylogic_epi64(mask, a, b, 0xCA); }
 NC_INL __m512i ld(const u8* p) { return _mm512_loadu_si512((const void*)p); }

@@ -9,7 +9,10 @@
 #endif
 #include <httplib.h>
 
-#include <strings.h>
+#include <cmath>
+#include <climits>
+#include <limits>
+#include <stdexcept>
 
 #include <cctype>
 #include <filesystem>
@@ -39,21 +42,13 @@ bool j_bool_or(const J& obj, const char* key, bool fallback) {
     return fallback;
 }
 
-template <typename J>
-double j_double_or(const J& obj, const char* key, double fallback) {
-    auto it = obj.find(key);
-    if (it != obj.end() && it->is_number()) return it->template get<double>();
-    return fallback;
-}
-
-template <typename J>
-i64 j_i64_or(const J& obj, const char* key, i64 fallback) {
-    auto it = obj.find(key);
-    if (it != obj.end() && it->is_number()) {
-        if (it->is_number_integer()) return it->template get<i64>();
-        return static_cast<i64>(it->template get<double>());
-    }
-    return fallback;
+std::string request_effort(const nlordered& j, const std::string& fallback) {
+    if (!j_bool_or(j, "enable_thinking", true)) return "none";
+    auto kwargs = j.find("chat_template_kwargs");
+    if (kwargs != j.end() && !j_bool_or(*kwargs, "enable_thinking", true)) return "none";
+    auto reasoning = j.find("reasoning");
+    auto nested = reasoning == j.end() ? fallback : j_string_or(*reasoning, "effort", fallback);
+    return normalize_effort(j_string_or(j, "reasoning_effort", nested), fallback);
 }
 
 template <typename J>
@@ -74,12 +69,38 @@ void parse_stops_tmpl(const J& j, std::vector<std::string>& stops) {
 }
 
 template <typename J>
-void parse_sampler_tmpl(const J& j, u64 seed_fallback, SamplerParams& sp) {
-    sp.temperature = (f32)j_double_or(j, "temperature", 0.6);
-    sp.top_p = (f32)j_double_or(j, "top_p", 1.0);
-    sp.min_p = (f32)j_double_or(j, "min_p", 0.005);
-    sp.top_k = (int)j_i64_or(j, "top_k", 0);
-    sp.seed = (u64)j_i64_or(j, "seed", (i64)seed_fallback);
+void parse_generation_options(const J& j, u64 seed_fallback, SamplerParams& sp, int& max_new) {
+    auto number = [&](const char* key, double fallback, double lo, double hi) {
+        auto it = j.find(key);
+        if (it == j.end() || it->is_null()) return fallback;
+        if (!it->is_number()) throw std::invalid_argument(std::string(key) + " must be numeric");
+        double value = it->template get<double>();
+        if (!std::isfinite(value) || value < lo || value > hi)
+            throw std::invalid_argument(std::string(key) + " is outside the supported range");
+        return value;
+    };
+    auto integer = [&](const char* key, int fallback, int lo, int hi) {
+        auto it = j.find(key);
+        if (it == j.end() || it->is_null()) return fallback;
+        if (!it->is_number_integer() || *it < lo || *it > hi ||
+            (it->is_number_unsigned() && it->template get<u64>() > static_cast<u64>(hi)))
+            throw std::invalid_argument(std::string(key) + " must be an integer in the supported range");
+        return it->template get<int>();
+    };
+    sp.temperature = (f32)number("temperature", 0.6, 0, std::numeric_limits<f32>::max());
+    sp.top_p = (f32)number("top_p", 1, 0, 1);
+    if (sp.top_p <= 0) throw std::invalid_argument("top_p must be positive");
+    sp.min_p = (f32)number("min_p", 0.005, 0, 1);
+    sp.top_k = integer("top_k", 0, 0, INT_MAX);
+    integer("n", 1, 1, 1);
+    sp.seed = seed_fallback;
+    auto seed = j.find("seed");
+    if (seed != j.end() && !seed->is_null()) {
+        if (!seed->is_number_integer()) throw std::invalid_argument("seed must be an integer");
+        sp.seed = seed->template get<u64>();
+    }
+    int limit = integer("max_completion_tokens", integer("max_tokens", max_new, INT_MIN, INT_MAX), INT_MIN, INT_MAX);
+    if (limit > 0) max_new = limit;
 }
 
 template <typename J>
@@ -94,6 +115,7 @@ bool parse_messages_tmpl(const J& jmsgs, std::vector<ChatMessage>& out, std::str
             return false;
         }
         ChatMessage m;
+        m.index = static_cast<int>(out.size());
         m.role = j_string_or(jm, "role", "");
         if (m.role == "developer") m.role = "system";
 
@@ -106,6 +128,10 @@ bool parse_messages_tmpl(const J& jmsgs, std::vector<ChatMessage>& out, std::str
                 for (const auto& p : *jc) {
                     if (!p.is_object()) continue;
                     const std::string ptype = j_string_or(p, "type", "");
+                    if (m.role != "user" && m.role != "tool" && (ptype == "image" || ptype == "image_url" || ptype == "input_image")) {
+                        err = "image parts are only supported in user messages or tool results";
+                        return false;
+                    }
                     if (ptype == "text" || ptype == "input_text") {
                         const std::string t = j_string_or(p, "text", "");
                         m.content += t;
@@ -166,7 +192,11 @@ bool parse_messages_tmpl(const J& jmsgs, std::vector<ChatMessage>& out, std::str
                     auto ja = fn->find("arguments");
                     if (ja != fn->end()) {
                         if (ja->is_string()) args = ja->template get<std::string>();
-                        else if (!ja->is_null()) args = ja->dump();
+                        else if (!ja->is_null()) {
+                            const auto raw = ja->dump();
+                            SoftErrors guard;
+                            args = json_canonical(Json::parse(raw.data(), raw.size()));
+                        }
                     }
                     m.tool_calls.push_back({j_string_or(*fn, "name", ""), std::move(args)});
                 }
@@ -180,6 +210,7 @@ bool parse_messages_tmpl(const J& jmsgs, std::vector<ChatMessage>& out, std::str
 // Preserves exact caller key order via nlohmann::ordered_json and delegates validation +
 // Python-compatible canonical formatting to chat.cpp so [AVAILABLE_TOOLS] tokens stay bit-identical.
 bool parse_tools_canonical(const nlordered& j, std::string& tools_json, std::string& err) {
+    if (j_string_or(j, "tool_choice", "") == "none") return true;
     auto jt = j.find("tools");
     if (jt == j.end() || jt->is_null() || !jt->is_array() || jt->empty()) return true;
     const std::string raw = jt->dump(-1, ' ', false, nlordered::error_handler_t::replace);
@@ -328,7 +359,7 @@ bool check_api_auth_headers(std::string_view authorization,
     if (api_key.empty()) return true;
     if (!authorization.empty()) {
         if (authorization.size() > 7 &&
-            strncasecmp(authorization.data(), "Bearer ", 7) == 0 &&
+            contains_ci(authorization.substr(0, 7), "Bearer ") &&
             authorization.substr(7) == api_key) {
             return true;
         }
@@ -346,9 +377,13 @@ bool check_api_auth(const httplib::Request& req, const std::string& api_key) {
 }
 
 std::string normalize_effort(const std::string& raw, const std::string& fallback) {
-    if (raw == "low" || raw == "high" || raw == "max") return raw;
-    if (raw == "none" || raw == "minimal") return "low";
-    if (raw == "medium") return "high";
+    std::string level = raw;
+    for (char& c : level) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (level == "low" || level == "high" || level == "max" || level == "none") return level;
+    if (level == "xhigh") return "max";
+    if (level == "off") return "none";
+    if (level == "minimal") return "low";
+    if (level == "medium") return "high";
     return fallback;
 }
 
@@ -356,41 +391,154 @@ bool parse_messages_json(const nljson& jmsgs, std::vector<ChatMessage>& out, std
     return parse_messages_tmpl(jmsgs, out, err);
 }
 
-void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs) {
+namespace {
+
+void append_user_into(ChatMessage& prev, ChatMessage& m) {
+    if (!prev.parts.empty() || !m.parts.empty()) {
+        if (prev.parts.empty() && !prev.content.empty()) {
+            ContentPart cp;
+            cp.kind = ContentPart::TEXT;
+            cp.text = prev.content;
+            prev.parts.push_back(std::move(cp));
+        }
+        if (!prev.parts.empty() && (!m.parts.empty() || !m.content.empty())) {
+            ContentPart sep;
+            sep.kind = ContentPart::TEXT;
+            sep.text = "\n\n";
+            prev.parts.push_back(std::move(sep));
+        }
+        if (!m.parts.empty()) {
+            for (auto& p : m.parts) prev.parts.push_back(std::move(p));
+        } else if (!m.content.empty()) {
+            ContentPart cp;
+            cp.kind = ContentPart::TEXT;
+            cp.text = m.content;
+            prev.parts.push_back(std::move(cp));
+        }
+    }
+    if (!prev.content.empty() && !m.content.empty()) prev.content += "\n\n";
+    prev.content += m.content;
+}
+
+void append_assistant_into(ChatMessage& prev, ChatMessage& m) {
+    if (!m.reasoning.empty()) {
+        if (!prev.reasoning.empty()) prev.reasoning += "\n\n";
+        prev.reasoning += m.reasoning;
+    }
+    if (!m.content.empty()) {
+        if (!prev.content.empty()) prev.content += "\n\n";
+        prev.content += m.content;
+    }
+    for (auto& tc : m.tool_calls) {
+        prev.tool_calls.push_back(std::move(tc));
+    }
+}
+
+void merge_adjacent_roles(std::vector<ChatMessage>& msgs) {
     std::vector<ChatMessage> merged;
     merged.reserve(msgs.size());
     for (auto& m : msgs) {
         if (!merged.empty() && merged.back().role == "user" && m.role == "user") {
-            ChatMessage& prev = merged.back();
-            if (!prev.parts.empty() || !m.parts.empty()) {
-                if (prev.parts.empty() && !prev.content.empty()) {
-                    ContentPart cp;
-                    cp.kind = ContentPart::TEXT;
-                    cp.text = prev.content;
-                    prev.parts.push_back(std::move(cp));
-                }
-                if (!prev.parts.empty() && (!m.parts.empty() || !m.content.empty())) {
-                    ContentPart sep;
-                    sep.kind = ContentPart::TEXT;
-                    sep.text = "\n\n";
-                    prev.parts.push_back(std::move(sep));
-                }
-                if (!m.parts.empty()) {
-                    for (auto& p : m.parts) prev.parts.push_back(std::move(p));
-                } else if (!m.content.empty()) {
-                    ContentPart cp;
-                    cp.kind = ContentPart::TEXT;
-                    cp.text = m.content;
-                    prev.parts.push_back(std::move(cp));
-                }
-            }
-            if (!prev.content.empty() && !m.content.empty()) prev.content += "\n\n";
-            prev.content += m.content;
+            append_user_into(merged.back(), m);
+        } else if (!merged.empty() && merged.back().role == "assistant" &&
+                   merged.back().tool_calls.empty() && m.role == "assistant") {
+            append_assistant_into(merged.back(), m);
         } else {
             merged.push_back(std::move(m));
         }
     }
     msgs = std::move(merged);
+}
+
+} // namespace
+
+void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs) {
+    std::vector<ChatMessage> merged;
+    merged.reserve(msgs.size());
+    for (auto& m : msgs) {
+        if (!merged.empty() && merged.back().role == "user" && m.role == "user") {
+            append_user_into(merged.back(), m);
+        } else {
+            merged.push_back(std::move(m));
+        }
+    }
+    msgs = std::move(merged);
+}
+
+void normalize_chat_messages(std::vector<ChatMessage>& msgs) {
+    if (msgs.empty()) return;
+
+    // STRICT BIT-IDENTITY FAST PATH:
+    // If the conversation is already valid under Mistral v15 chat_error(), return with zero mutations
+    // so Radix KV cache prefixes remain 100% bit-identical.
+    if (chat_error(msgs, "low").empty()) return;
+
+    // Do not mask unknown roles or non-assistant reasoning/tool_calls; let chat_error() reject them.
+    for (const auto& m : msgs) {
+        if (m.role != "system" && m.role != "user" && m.role != "assistant" && m.role != "tool") return;
+        if (m.role != "assistant" && (!m.reasoning.empty() || !m.tool_calls.empty())) return;
+    }
+
+    // 1. Merge consecutive leading system messages into msgs[0], and convert any mid-conversation
+    //    system message into a user message (keeps msgs[0] system prompt KV prefix intact!).
+    {
+        std::vector<ChatMessage> out;
+        out.reserve(msgs.size());
+        bool seen_non_system = false;
+        for (auto& m : msgs) {
+            if (m.role == "system") {
+                if (!seen_non_system) {
+                    if (!out.empty() && out.back().role == "system") {
+                        if (!out.back().content.empty() && !m.content.empty()) out.back().content += "\n\n";
+                        out.back().content += m.content;
+                    } else {
+                        out.push_back(std::move(m));
+                    }
+                } else {
+                    m.role = "user";
+                    out.push_back(std::move(m));
+                }
+            } else {
+                seen_non_system = true;
+                out.push_back(std::move(m));
+            }
+        }
+        msgs = std::move(out);
+    }
+
+    // 2. Convert orphan tool results (not preceded by an assistant message with tool_calls in the
+    //    current tool group) into user messages so alternation never breaks after compaction.
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        if (msgs[i].role != "tool") continue;
+        size_t k = i;
+        while (k > 0 && msgs[k - 1].role == "tool") --k;
+        const bool has_caller = (k > 0 && msgs[k - 1].role == "assistant" && !msgs[k - 1].tool_calls.empty());
+        if (!has_caller) {
+            msgs[i].role = "user";
+        }
+    }
+
+    // 3. Merge consecutive user messages (preserving all multimodal parts) and consecutive plain
+    //    assistant messages (including plain assistant followed by assistant with tool_calls).
+    merge_adjacent_roles(msgs);
+
+    // 4. Drop empty trailing assistant messages (content, reasoning, and tool_calls all empty).
+    while (!msgs.empty() && msgs.back().role == "assistant" &&
+           msgs.back().content.empty() && msgs.back().reasoning.empty() && msgs.back().tool_calls.empty()) {
+        msgs.pop_back();
+    }
+
+    // 5. If the first message after the optional leading system message is not a user message
+    //    (e.g., compaction summary rendered as an assistant turn), anchor it with an empty user turn.
+    const size_t first_non_sys = (!msgs.empty() && msgs[0].role == "system") ? 1 : 0;
+    if (first_non_sys < msgs.size() && msgs[first_non_sys].role != "user") {
+        ChatMessage anchor;
+        anchor.role = "user";
+        anchor.content = "";
+        anchor.index = msgs[first_non_sys].index;
+        msgs.insert(msgs.begin() + (ptrdiff_t)first_non_sys, std::move(anchor));
+    }
+
 }
 
 bool parse_chat_completion_request(const std::string& body,
@@ -411,12 +559,12 @@ bool parse_chat_completion_request(const std::string& body,
             return false;
         }
         if (!parse_messages_tmpl(j.at("messages"), out.msgs, err)) return false;
-        merge_consecutive_user_messages(out.msgs);
+        normalize_chat_messages(out.msgs);
         if (chat_has_images(out.msgs) && !vision_enabled) {
             err = "image input received, but this checkpoint has no vision_encoder weights (run tools/ncx_fetch_vision.py to add vision.safetensors)";
             return false;
         }
-        out.effort = normalize_effort(j_string_or(j, "reasoning_effort", def_effort), def_effort);
+        out.effort = request_effort(j, def_effort);
         if (!parse_tools_canonical(j, out.tools_json, err)) return false;
 
         std::string ce = chat_error(out.msgs, out.effort);
@@ -425,10 +573,7 @@ bool parse_chat_completion_request(const std::string& body,
             return false;
         }
 
-        parse_sampler_tmpl(j, seed_fallback, out.sp);
-        i64 max_tok = j_i64_or(j, "max_tokens", def_max_tokens);
-        out.max_new = (int)j_i64_or(j, "max_completion_tokens", max_tok);
-        if (out.max_new < 1) out.max_new = def_max_tokens;
+        parse_generation_options(j, seed_fallback, out.sp, out.max_new);
 
         out.stream = j_bool_or(j, "stream", false);
         auto jso = j.find("stream_options");
@@ -461,9 +606,7 @@ bool parse_text_completion_request(const std::string& body,
             return false;
         }
         out.prompt = j.at("prompt").get<std::string>();
-        parse_sampler_tmpl(j, seed_fallback, out.sp);
-        out.max_new = (int)j_i64_or(j, "max_tokens", def_max_tokens);
-        if (out.max_new < 1) out.max_new = def_max_tokens;
+        parse_generation_options(j, seed_fallback, out.sp, out.max_new);
         out.stream = j_bool_or(j, "stream", false);
         auto jso = j.find("stream_options");
         if (jso != j.end() && jso->is_object()) {
@@ -505,7 +648,8 @@ bool parse_tokenize_request(const std::string& body,
         if (jm != j.end()) {
             out.is_text = false;
             if (!parse_messages_tmpl(*jm, out.msgs, err)) return false;
-            out.effort = normalize_effort(j_string_or(j, "reasoning_effort", def_effort), def_effort);
+            normalize_chat_messages(out.msgs);
+            out.effort = request_effort(j, def_effort);
             if (!parse_tools_canonical(j, out.tools_json, err)) return false;
             std::string ce = chat_error(out.msgs, out.effort);
             if (!ce.empty()) {
@@ -690,24 +834,22 @@ std::string SseDeltaFormatter::format_opening_chunk() const {
 void SseDeltaFormatter::append_chunk(std::string& wire, const nljson& delta) const {
     if (delta.is_null() || delta.empty()) return;
     wire += format_sse_data(make_chat_chunk_json(
-        cid, created, model_name, sys_fp, delta, nullptr, false));
+        cid, created, model_name, sys_fp, delta));
 }
 
 void SseDeltaFormatter::flush_pending_tool(std::string& wire, bool empty_args_fallback) {
     if (pending_tool_idx < 0) return;
-    size_t a = 0, b = pending_tool_name.size();
-    while (a < b && (pending_tool_name[a] == ' ' || pending_tool_name[a] == '\t' ||
-                     pending_tool_name[a] == '\n' || pending_tool_name[a] == '\r')) a++;
-    while (b > a && (pending_tool_name[b - 1] == ' ' || pending_tool_name[b - 1] == '\t' ||
-                     pending_tool_name[b - 1] == '\n' || pending_tool_name[b - 1] == '\r')) b--;
-    const std::string full_name = pending_tool_name.substr(a, b - a);
+    const std::string full_name = strip_space(pending_tool_name);
+    active_tool_idx = -1;
     if (!full_name.empty()) {
+        active_tool_idx = pending_tool_idx;
+        const int index = emitted_tools++;
         const char* init_args = empty_args_fallback ? "{}" : "";
         nljson delta = {
             {"tool_calls", nljson::array({
                 {
-                    {"index", pending_tool_idx},
-                    {"id", "call_" + cid + "_" + std::to_string(pending_tool_idx)},
+                    {"index", index},
+                    {"id", "call_" + cid + "_" + std::to_string(index)},
                     {"type", "function"},
                     {"function", {
                         {"name", full_name},
@@ -754,6 +896,9 @@ std::string SseDeltaFormatter::format_deltas(const std::vector<OutputParser::Del
             continue;
         }
         if (pending_tool_idx >= 0) {
+            // Delay the opening until the first real argument, or emit {} at tool end.
+            if (d.channel == OutputParser::TOOL_ARGS && d.tool_index == pending_tool_idx &&
+                strip_space(d.text).empty()) continue;
             // OpenAI streaming clients expect the complete function.name in one opening chunk.
             flush_pending_tool(wire, d.channel != OutputParser::TOOL_ARGS || d.tool_index != pending_tool_idx);
         }
@@ -763,10 +908,11 @@ std::string SseDeltaFormatter::format_deltas(const std::vector<OutputParser::Del
         } else if (d.channel == OutputParser::CONTENT) {
             delta = {{"content", d.text}};
         } else if (d.channel == OutputParser::TOOL_ARGS) {
+            if (active_tool_idx < 0 || d.tool_index != active_tool_idx) continue;
             delta = {
                 {"tool_calls", nljson::array({
                     {
-                        {"index", d.tool_index},
+                        {"index", emitted_tools - 1},
                         {"function", {{"arguments", d.text}}},
                     },
                 })},

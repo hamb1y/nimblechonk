@@ -5,12 +5,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
-
 #include "platform/cpu.h"
 #include "platform/platform.h"
+#include <windows.h>
 
+#include <cmath>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -91,7 +92,35 @@ uint32_t current_process_id() {
 }
 
 double loadavg_1m() {
-    return 0.0;
+    // Approximate load in physical-core units for the worker budget. Windows
+    // includes idle time in kernel time, so subtract it exactly once (PR #5).
+    static std::mutex mutex;
+    static const int cores = physical_core_count();
+    static uint64_t last_total = 0, last_idle = 0, last_ms = 0;
+    static double load = 0;
+    static bool sampled = false;
+    std::lock_guard<std::mutex> lock(mutex);
+    const uint64_t now = GetTickCount64();
+    if (last_total && now - last_ms < 250) return load;
+    FILETIME idle{}, kernel{}, user{};
+    if (!GetSystemTimes(&idle, &kernel, &user)) return load;
+    auto ticks = [](FILETIME t) {
+        return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+    };
+    const uint64_t total = ticks(kernel) + ticks(user);
+    const uint64_t idle_ticks = ticks(idle);
+    if (last_total && total > last_total && idle_ticks >= last_idle) {
+        const uint64_t elapsed = total - last_total;
+        const uint64_t inactive = idle_ticks - last_idle;
+        const double busy = inactive < elapsed ? double(elapsed - inactive) / elapsed : 0.0;
+        const double weight = sampled ? -std::expm1(-double(now - last_ms) / 60000.0) : 1.0;
+        load += weight * (cores * busy - load);
+        sampled = true;
+    }
+    last_total = total;
+    last_idle = idle_ticks;
+    last_ms = now;
+    return load;
 }
 
 int64_t monotonic_ns() {

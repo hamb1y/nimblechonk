@@ -12,7 +12,7 @@ namespace ek {
 
 namespace {
 
-#define EK_INLINE inline __attribute__((always_inline))
+#define EK_INLINE NC_FORCE_INLINE
 
 alignas(64) const float TBLF[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 // u8 table for vpermb: entry k -> 12 + 2*value(k & 15); replicated 4x so that the two garbage index bits are harmless

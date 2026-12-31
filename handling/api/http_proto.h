@@ -49,7 +49,9 @@ struct StopFilter {
         }
         const size_t keep = max_len > 1 ? (max_len - 1) : 0;
         if (pending.size() <= keep) return {};
-        const size_t n_emit = pending.size() - keep;
+        size_t n_emit = pending.size() - keep;
+        // A byte-based stop window may land inside a UTF-8 character.
+        while (n_emit && n_emit < pending.size() && (pending[n_emit] & 0xc0) == 0x80) --n_emit;
         std::string emit = pending.substr(0, n_emit);
         pending.erase(0, n_emit);
         return emit;
@@ -117,6 +119,7 @@ struct TokenizeRequest {
 
 std::string normalize_effort(const std::string& raw, const std::string& fallback);
 bool parse_messages_json(const nlohmann::json& jmsgs, std::vector<ChatMessage>& out, std::string& err);
+void normalize_chat_messages(std::vector<ChatMessage>& msgs);
 void merge_consecutive_user_messages(std::vector<ChatMessage>& msgs);
 bool parse_chat_completion_request(const std::string& body,
                                    const std::string& def_effort,
@@ -177,6 +180,8 @@ struct SseDeltaFormatter {
     std::string model_name;
     std::string sys_fp;
     int pending_tool_idx = -1;
+    int active_tool_idx = -1;  // parser index of the last nonempty tool name
+    int emitted_tools = 0;
     std::string pending_tool_name;
 
     SseDeltaFormatter(std::string id, long long ts, std::string model, std::string fp)

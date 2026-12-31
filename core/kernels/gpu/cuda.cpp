@@ -1,5 +1,7 @@
 #include "cuda.h"
 #include "graph.h"
+#include "vram.h"
+#include "nvrtc_target.h"
 #include "platform/cpu.h"
 #include "platform/dl.h"
 #include "platform/fs.h"
@@ -236,21 +238,7 @@ void init(const char* nvrtc_dll) {
 
     std::string path = (nvrtc_dll && *nvrtc_dll) ? nvrtc_dll : "";
     if (path.empty()) path = plat::get_env("NC_NVRTC");
-    if (path.empty()) {
-#ifndef _WIN32
-        path = "nvrtc";
-#else
-        std::string dir = plat::executable_dir();
-        for (const plat::DirEntry& de : plat::list_dir(dir, "nvrtc64_*.dll")) {
-            if (!de.is_dir && de.name.find(".alt.") == std::string::npos) {
-                path = dir + "\\" + de.name;
-                break;
-            }
-        }
-#endif
-    }
-    if (path.empty())
-        die("NVRTC not found: put nvrtc64_*.dll (and nvrtc-builtins64_*.dll) next to the executable, or set NC_NVRTC to its full path");
+    if (path.empty()) path = "nvrtc";  // platform loader handles toolkit and adjacent DLLs
     {
         std::string dir = path;
         size_t cut = dir.find_last_of("\\/");
@@ -276,13 +264,19 @@ void init(const char* nvrtc_dll) {
     if (const std::string e = arch_error(g_name, maj, min); !e.empty()) die("%s", e.c_str());
     g_arch = strf("sm_%d%d", maj, min);
     g_cc = maj * 10 + min;
-    // Choose architecture-accelerated NVRTC virtual target when supported by the loaded NVRTC version.
-    g_nvrtc_arch = g_arch;
-    if (g_cc == 90 && g_nvrtc_ver >= 120) g_nvrtc_arch = "compute_90a";
-    else if (g_cc == 100 && g_nvrtc_ver >= 128) g_nvrtc_arch = "compute_100a";
-    else if (g_cc == 103 && g_nvrtc_ver >= 129) g_nvrtc_arch = "compute_103a";
-    else if (g_cc == 120 && g_nvrtc_ver >= 128) g_nvrtc_arch = "compute_120a";
-    else if (g_cc == 121 && g_nvrtc_ver >= 129) g_nvrtc_arch = "compute_121a";
+    // Query the loaded compiler, which may be older than the installed GPU/driver.
+    auto count_archs = reinterpret_cast<int (*)(int*)>(plat::dl_sym(rt, "nvrtcGetNumSupportedArchs"));
+    auto get_archs = reinterpret_cast<int (*)(int*)>(plat::dl_sym(rt, "nvrtcGetSupportedArchs"));
+    std::vector<int> archs;
+    int count = 0;
+    if (count_archs && get_archs && count_archs(&count) == 0 && count > 0 && count < 1024) {
+        archs.resize(count);
+        if (get_archs(archs.data()) != 0) archs.clear();
+    }
+    g_nvrtc_arch = select_nvrtc_target(g_cc, g_nvrtc_ver, archs);
+    if (g_nvrtc_arch.empty())
+        die("NVRTC %d.%d cannot target %s. Install a newer CUDA toolkit or set NC_NVRTC.",
+            g_nvrtc_ver / 10, g_nvrtc_ver % 10, g_arch.c_str());
     cuDeviceGetAttribute(&g_sm_count, 16 /*MULTIPROCESSOR_COUNT*/, dev);
     cuDeviceGetAttribute(&g_l2_bytes, 38 /*L2_CACHE_SIZE*/, dev);
     cuDeviceGetAttribute(&g_smem_per_sm, 81 /*MAX_SHARED_MEMORY_PER_MULTIPROCESSOR*/, dev);
@@ -309,7 +303,16 @@ int max_smem_per_sm() { return g_smem_per_sm; }
 int max_smem_per_block() { return g_smem_per_block; }
 int nvrtc_version() { return g_nvrtc_ver; }
 std::string arch_nvrtc_target() { return g_nvrtc_arch; }
-size_t mem_free() { size_t f = 0, t = 0; CK(cuMemGetInfo_v2(&f, &t)); return f; }
+size_t mem_free_cuda() { size_t f = 0, t = 0; CK(cuMemGetInfo_v2(&f, &t)); return f; }
+size_t mem_free() {
+#ifdef _WIN32
+    // WDDM reports 0 free long before the card is full (measured on a 16 GB RTX 5080: reads 0 with 3.6 GB
+    // physically free, and stays 0 while cuMemAlloc keeps succeeding). Once the physical rule (NVML) is open,
+    // report the physically free VRAM instead so the pass's plan and allocation checks see the real headroom.
+    if (const size_t phys = vram_phys_free(); phys > 0) return phys;
+#endif
+    return mem_free_cuda();
+}
 size_t mem_total() { return g_total; }
 
 std::string pci_bus_id() {

@@ -3,6 +3,7 @@
 // program is compiled for AVX-512. Only the arithmetic lives here: the thread pool (cx::Pool), the encoder, the
 // expander and the scalar evaluator are in compact.cpp, compiled for the program's baseline.
 #define NOMINMAX
+#include <bit>
 #include "compact_avx512.h"
 #include "conv_avx512.h"
 
@@ -24,7 +25,7 @@ inline u32 rd32(const u8* p) { u32 v; memcpy(&v, p, 4); return v; }
 // ================================================================================================ AVX-512 kernel
 namespace {
 
-#define CX_INLINE inline __attribute__((always_inline))
+#define CX_INLINE NC_FORCE_INLINE
 
 alignas(64) const float TBLF[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 struct Tbl1 { alignas(64) uint8_t v[64]; constexpr Tbl1() : v() { const int m2[8] = {0, 1, 2, 3, 4, 6, 8, 12}; for (int k = 0; k < 64; k++) { const int c = k & 15; v[k] = (uint8_t)((c & 8) ? 12 - m2[c & 7] : 12 + m2[c & 7]); } } };
@@ -392,7 +393,7 @@ void run_task(TaskState& w, const XDigits& xq, const u8* rec, int u, float* out,
     std::memset(out, 0, sizeof(float) * NO);
     const u64 m = rd64(rec + MASK_OFF + 8 * u);
     const int p0 = rd16(rec + PREFIX_OFF + 2 * u);
-    const int n = __builtin_popcountll(m);
+    const int n = std::popcount(m);
     if (!n) return;
     const u8* tc = rec + CODES_OFF + 384ull * p0;
     const u8* sp = rec + rd32(rec + 20) + rd32(rec + SOFF_OFF + 4 * u);   // Header::scales_off at byte 20
@@ -427,7 +428,7 @@ void run_task(TaskState& w, const XDigits& xq, const u8* rec, int u, float* out,
         hm |= (u64)_mm512_cmp_ps_mask(h, _mm512_setzero_ps(), _CMP_NEQ_UQ) << (16 * gi);
     }
     if (n < 64) hm &= (1ull << n) - 1;
-    const int na = __builtin_popcount((u32)m), nb = n - na;
+    const int na = std::popcount((u32)m), nb = n - na;
     const u8* c2 = rec + rd32(rec + 36) + 384ull * p0;                        // Header::w2_off at byte 36
     Unit UA, UB;
     if (na) { open_unit(sp, 48, UA); sp += UA.size; }
@@ -458,7 +459,7 @@ void run_task_batch(TaskState& w, const XDigits* const* xqs, int n_act, const u8
     for (int i = 0; i < n_act; ++i) std::memset(outs[i], 0, sizeof(float) * NO);
     const u64 m = rd64(rec + MASK_OFF + 8 * u);
     const int p0 = rd16(rec + PREFIX_OFF + 2 * u);
-    const int n = __builtin_popcountll(m);
+    const int n = std::popcount(m);
     if (!n) return;
     const u8* tc = rec + CODES_OFF + 384ull * p0;
     const u8* sp = rec + rd32(rec + 20) + rd32(rec + SOFF_OFF + 4 * u);
@@ -501,7 +502,7 @@ void run_task_batch(TaskState& w, const XDigits* const* xqs, int n_act, const u8
         if (n < 64) hm[i] &= (1ull << n) - 1;
         hm_all |= hm[i];
     }
-    const int na = __builtin_popcount((u32)m), nb = n - na;
+    const int na = std::popcount((u32)m), nb = n - na;
     const u8* c2 = rec + rd32(rec + 36) + 384ull * p0;
     Unit UA, UB;
     if (na) { open_unit(sp, 48, UA); sp += UA.size; }

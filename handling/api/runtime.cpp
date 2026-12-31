@@ -10,6 +10,9 @@
 
 #include "api/http_proto.h"
 #include "kernels/gpu/arch_dispatch.h"
+#ifdef NC_HIP
+#include "kernels/gpu/attn.h"
+#endif
 #include "kernels/gpu/cuda.h"
 #include "kernels/gpu/expert.h"
 #include "kernels/gpu/linear.h"
@@ -100,7 +103,13 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     if (cfg.memory.vram_gb > 0.0) {
         eo.vram_slots_max = (int)std::min<double>((double)n_exp, std::max(0.0, cfg.memory.vram_gb * 1e9 / (double)rec));
     }
+#ifdef NC_HIP
+    // An explicit count is still subject to the card's free memory, reserve and --vram-gb.
+    if (cfg.core.gpu_experts >= 0) eo.vram_slots_max = std::min(eo.vram_slots_max, cfg.core.gpu_experts);
+    eo.vram_headroom = std::max(eo.vram_headroom, eo.vram_floor);
+#else
     if (cfg.core.gpu_experts >= 0) eo.vram_slots = cfg.core.gpu_experts;
+#endif
 
     eo.verbose = !cfg.core.quiet;
     eo.sched = 1;
@@ -124,9 +133,13 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.ffn1 = cfg.core.ffn1;
     eo.slab_cols = true;
     eo.mix11 = true;
+#ifdef NC_HIP
+    eo.expert_tail = 3;      // stream/event overlap; the two-row tail and chained gates require CUDA graphs
+#else
     eo.expert_tail = 7;
     eo.graphs = cfg.core.graphs;
     eo.chain_gates = true;
+#endif
     eo.late_lookahead = true;
     eo.bell = cfg.core.bell;
     eo.bell_limit_us = cfg.core.bell_limit_us;
@@ -137,26 +150,31 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.emb_cache = cfg.core.emb_cache;
     eo.mix0_cache = cfg.core.mix0_cache;
     eo.host_trim = true;
+#ifndef NC_HIP
     eo.gpu_ahead = 21;
     eo.gpu_ahead_mix_mb = 24;
     eo.gpu_ahead_min_cpu = 6;
     eo.gpu_reader_mb = 24;
+#endif
     eo.warm_guess = cfg.tiering.warm_guess;
     use_gpu_sample = cfg.core.gpu_sample;
     ingest_min = cfg.core.ingest_min_tokens;
 
     io.gemm_order = 1;
     io.io_graded = true;
-    // Keep 0.75 GiB OS margin during ingest (Engine::ingest self-grades reader buffers down to ~14 MiB and shrinks
-    // segment size if needed, preventing catastrophic silent fallback to 20 tok/s token-by-token prefill!).
+#ifdef NC_HIP
+    // Pinned staging memory is not reclaimable. Grade the reader before crossing the hard RAM floor.
+    io.host_keep_ram_gb = std::max(cfg.core.ingest_keep_ram_gb, ram_reserve_hard_gib);
+#else
     io.host_keep_ram_gb = std::min(cfg.core.ingest_keep_ram_gb, 0.75);
+#endif
 
     gpu::init();
     if (eo.verbose) {
-        server_log("gpu kernels: %s", gpu::kernel_profile_desc().c_str());
+        server_log("gpu kernels: %s (compiler target %s)", gpu::kernel_profile_desc().c_str(), gpu::arch_nvrtc_target().c_str());
         server_log("kernel cache: %s", gpu::kernel_cache_desc().c_str());
         server_log("dense weights: 12-bit packing %s", cfg.core.pack12 ? "ON" : "off");
-        server_log("vram guardrails: hard floor %.0f MiB (NVML), soft reserve %.0f MiB",
+        server_log("vram guardrails: hard floor %.0f MiB, soft reserve %.0f MiB",
                    vram_reserve_hard_mb, vram_reserve_soft_mb);
     }
 
@@ -213,8 +231,6 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     }
 
     // TierOptions with hard RAM ceiling (default 0 = auto: total system RAM - 4 GiB) and SOFT OS MemAvailable reserve.
-    // Reserve +0.75 GiB headroom when kv_host_kv is enabled so long-context host-mapped FP8 K/V + prefill reader buffers
-    // keep MemAvailable cleanly above the 3.0 GiB hard floor.
     plat::SystemMemory ms{};
     plat::query_system_memory(&ms);
     const double gib = 1024.0 * 1024.0 * 1024.0;
@@ -224,7 +240,22 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                                          : std::max(0.0, total_ram_gib - ram_reserve_soft_gib);
     ram_limit_gib = eff_ram_limit_gib;
     const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
+#ifdef NC_HIP
+    // Each growing host cache is replaced before its old allocation can be freed. Leave room for
+    // the remaining rows and one overlapping allocation. Fixed-size caches are already resident.
+    size_t host_growth = 0, largest_cache = 0;
+    if (eo.kv_host_kv && eo.kv_fp8 && eng->kv_progressive()) {
+        const size_t rows = (size_t)std::max(0, eo.max_ctx - eng->kv_capacity());
+        for (const auto* att : eng->attn_cores()) {
+            const size_t stride = gpu::attn_kv8_stride(att);
+            host_growth += rows * stride;
+            largest_cache = std::max(largest_cache, (size_t)eo.max_ctx * stride);
+        }
+    }
+    const double extra_host_kv_gib = (double)(host_growth + largest_cache) / gib;
+#else
     const double extra_host_kv_gib = cfg.memory.kv_host_kv ? 0.75 : 0.0;
+#endif
     const double avail_ram = std::max(0.0, (double)ms.avail_phys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
     const double cap_ram = std::max(0.0, (eff_ram_limit_gib - extra_host_kv_gib) * gib);
     double ram = std::min(cap_ram, avail_ram);
@@ -359,7 +390,7 @@ void Runtime::enforce_resource_guardrails() {
         }
     }
 
-    // 2. CPU Soft Cap Guardrail (throttle active workers under elevated /proc/loadavg)
+    // Scale the worker pool against the platform load estimate.
     if (cpu && soft_threads < hard_threads) {
         const double load1 = plat::loadavg_1m();
         const double soft_thresh = (double)phys_cores_total * ((double)cpu_soft_cap_pct / 100.0);
@@ -380,7 +411,7 @@ void Runtime::enforce_resource_guardrails() {
         }
     }
 
-    // 3. GPU VRAM Hard Floor Guardrail (NVML physical floor)
+    // 3. GPU VRAM hard floor
     if (eng && eo.vram_floor > 0) {
         eng->keep_floor();
     }
@@ -390,7 +421,7 @@ bool Runtime::maybe_compact_kv_window() {
     if (!eng || kv_window <= 0 || eng->pos() < kv_window) return false;
     const int old_pos = eng->pos();
     const int sink = std::clamp(kv_sink, 0, kv_window / 2);
-    const int new_pos = eng->compact_kv_window(kv_window, kv_sink);
+    const int new_pos = eng->compact_kv_window(kv_window, sink);
     if (new_pos >= old_pos) return false;
     const int keep_tail = new_pos - sink;
     if ((int)radix.kv_ids.size() == old_pos && keep_tail > 0) {
@@ -402,7 +433,7 @@ bool Runtime::maybe_compact_kv_window() {
     } else if ((int)radix.kv_ids.size() > new_pos) {
         radix.kv_ids.resize((size_t)new_pos);
     }
-    radix.last_conv.eos = false;
+    radix.on_kv_compacted(sink);
     if (eo.verbose) {
         server_log("kv-window: compacted KV cache %d -> %d tokens (sink=%d, tail=%d; 45 GDP recurrent states preserved)",
                    old_pos, new_pos, sink, keep_tail);
@@ -474,7 +505,7 @@ void Runtime::update_telemetry(Telemetry& tele) {
     }
 
     std::lock_guard<std::mutex> lk(tele.mu);
-    tele.device_name = gpu::device_name() ? gpu::device_name() : "CUDA GPU";
+    tele.device_name = gpu::device_name() ? gpu::device_name() : "GPU";
     tele.gpu_arch = gpu::kernel_profile_desc();
     tele.cpu_kernel = cpu ? cpu->kernel_name() : "";
     tele.cpu_threads = cpu ? cpu->threads() : 0;
@@ -592,7 +623,7 @@ std::shared_ptr<vision::EncodedImage> Runtime::encode_image_cached(const Content
         std::lock_guard<std::mutex> lk(tele->mu);
         tele->vision_encoded_total = vision_encoded_total;
         tele->vision_last_ms = vision_last_ms;
-        tele->vision_cache_entries = vision_cache.size() + 1;
+        tele->vision_cache_entries = std::min<size_t>(8, vision_cache.size() + 1);
     }
     if (eo.verbose) {
         server_log("vision [CPU %s]: encoded %dx%d -> %d img tokens (decode %.1f ms, prep %.1f ms, ViT %.0f ms, 0 MiB VRAM)",
@@ -624,8 +655,12 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     if (ids.empty()) return res;
 
     std::vector<int> feed(ids.begin() + (ptrdiff_t)common, ids.end());
-    if (eng->pos() + (int)feed.size() >= eng->options().max_ctx) {
+    if (ids.size() >= (size_t)eng->options().max_ctx ||
+        eng->pos() + (int)feed.size() >= eng->options().max_ctx) {
         res.finish_reason = "length";
+        res.error = "prompt length (" + std::to_string(ids.size()) +
+                    " tokens) exceeds max_context_length (" + std::to_string(eng->options().max_ctx) + ")";
+        res.error_code = "context_length_exceeded";
         return res;
     }
 
@@ -650,10 +685,13 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     Timer tp;
 
     size_t first = 0;
-    // Critical OOM RAM guardrail: Engine::ingest self-grades down to a ~14 MiB reader and shrinks segments,
-    // so only skip layer-major prefill under extreme OS OOM pressure (< 0.75 GiB MemAvailable).
+    // Engine::ingest grades the reader and segment size against available RAM.
     const double mem_avail_gib = plat::mem_available_gib();
+#ifdef NC_HIP
+    const double ingest_min_avail_gib = ram_reserve_hard_gib;
+#else
     const double ingest_min_avail_gib = std::min(0.75, ram_reserve_hard_gib);
+#endif
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
 
     auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
@@ -693,20 +731,42 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             IngestStats is;
             int got = eng->ingest(feed.data() + begin_idx, n_chunk, io_run, &is, ov_chunk);
             if (io_run.cancel()) {
-                radix.kv_ids.clear();
+                radix.clear(eng.get());
+                return false;
+            }
+            if (got < 0) {
+                // Engine::ingest() returned -1 => start_over() wiped eng->pos() to 0 (e.g. VRAM unpark failure).
+                // Never feed a suffix into an empty engine!
+                server_log("prefill: ingest reset engine state (%s); clearing radix cache",
+                           is.note.empty() ? "unknown reason" : is.note.c_str());
+                radix.clear(eng.get());
+                res.error = "prefill aborted (" + (is.note.empty() ? std::string("VRAM/memory exhausted") : is.note) + ")";
+                res.error_code = "prefill_error";
                 return false;
             }
             if (got != n_chunk && n_chunk >= 256) {
-                // Retry once with compact segment + low host RAM floor before EVER falling back to 20 tok/s token prefill!
+                // Retry once with a compact segment before falling back to token prefill.
                 server_log("prefill: ingest attempt 1 returned %d/%d (%s) — retrying compact layer-major pass",
                            got, n_chunk, is.note.empty() ? "unknown reason" : is.note.c_str());
                 IngestOptions io_low = io_run;
+#ifdef NC_HIP
+                io_low.host_keep_ram_gb = ram_reserve_hard_gib;
+#else
                 io_low.host_keep_ram_gb = 0.35;
+#endif
                 io_low.segment = std::min(n_chunk, 8192);
                 is = IngestStats{};
                 got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is, ov_chunk);
                 if (io_low.cancel()) {
-                    radix.kv_ids.clear();
+                    radix.clear(eng.get());
+                    return false;
+                }
+                if (got < 0) {
+                    server_log("prefill: retry ingest reset engine state (%s); clearing radix cache",
+                               is.note.empty() ? "unknown reason" : is.note.c_str());
+                    radix.clear(eng.get());
+                    res.error = "prefill aborted (" + (is.note.empty() ? std::string("VRAM/memory exhausted") : is.note) + ")";
+                    res.error_code = "prefill_error";
                     return false;
                 }
             }
@@ -791,6 +851,14 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
             res.finish_reason = "stop";
             return res;
         }
+        // Save the forced pre-generation Radix anchor at ids.size() - 1 (RIGHT BEFORE the final prompt
+        // token `[/INST]`) so BOTH identical retries (max_rewind = ids.size() - 1) AND multi-turn
+        // rewinds (radix-turn-rewind) hit 99.999% cached without a 1-token off-by-one cold-reset!
+        if (save_ckpt && !radix.kv_ids.empty()) {
+            radix.save_checkpoint(*eng, "", /*force=*/true);
+            res.pre_gen_pos = radix.kv_ids.size();
+            res.pre_gen_last_tok = feed.back();
+        }
         const f32* ov_last = embed_override ? embed_override[common + feed.size() - 1] : nullptr;
         step_logits(feed.back(), ov_last);
         radix.kv_ids.push_back(feed.back());
@@ -799,8 +867,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     res.t1 = tiers->stats();
 
     if (max_new <= 0) {
-        if (save_ckpt) radix.save_checkpoint(*eng);
-    maybe_compact_kv_window();
+        maybe_compact_kv_window();
         res.t2 = res.t1;
         return res;
     }
@@ -808,7 +875,6 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     int tok_id = cd ? smp.sample_cands(cd->id, cd->val, cd->n, cd->max) : smp.sample(logits, vocab);
     if (tok_id < 0) tok_id = smp.sample(eng->fetch_logits(), vocab);
 
-    if (save_ckpt) radix.save_checkpoint(*eng);
     maybe_compact_kv_window();
 
     if (tele) {
@@ -888,7 +954,11 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     }
     if (dg) dg->settle();
     if ((int)radix.kv_ids.size() > eng->pos()) radix.kv_ids.resize((size_t)eng->pos());
-    NC_ASSERT((int)radix.kv_ids.size() == eng->pos());
+    if ((int)radix.kv_ids.size() != eng->pos()) {
+        server_log("warning: decode kv_ids drift (%zu != %d); resetting radix cache",
+                   radix.kv_ids.size(), eng->pos());
+        radix.clear(eng.get());
+    }
 
     res.t_gen = tg.sec();
     res.t2 = tiers->stats();
@@ -900,7 +970,7 @@ RunResult Runtime::run_completion(const std::vector<int>& ids, const SamplerPara
                                   Telemetry* tele,
                                   const std::function<void(int, int)>& on_prefill_progress,
                                   const std::function<bool()>& is_cancelled) {
-    radix.last_conv.eos = false;
+    if (ids.size() < (size_t)eng->options().max_ctx) radix.last_conv.eos = false;
     std::string mode;
     size_t common = radix.resolve_prefix_ids(*eng, ids, reuse_kv, mode);
     return run_with_prefix(ids, common, mode, sp, max_new, reuse_kv, tele, on_token,
@@ -916,6 +986,8 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         if (!vision) {
             RunResult err_res;
             err_res.finish_reason = "stop";
+            err_res.error = "vision encoder not loaded";
+            err_res.error_code = "vision_error";
             return err_res;
         }
         const auto& vc = vision->config();
@@ -933,26 +1005,44 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
             int img_cursor = 0;
             for (size_t i = n_prev + 1; i < msgs.size(); ++i) {
                 const ChatMessage& m = msgs[i];
-                if (m.role == "user") {
+                if (chat_implied_turn(msgs, i)) ids.push_back(eos_id);
+                if (m.role == "user" || m.role == "tool") {
                     for (const ContentPart& p : m.parts) {
                         if (p.kind == ContentPart::IMAGE) {
                             auto e = encode_image_cached(p, enc_err, tele, is_cancelled, on_prefill_progress);
                             if (!e) {
-                                server_log("vision error: %s", enc_err.c_str());
-                                RunResult r; r.finish_reason = "stop"; return r;
+                                RunResult r;
+                                r.finish_reason = "stop";
+                                if (!(is_cancelled && is_cancelled()) && !(stop_flag && stop_flag->load())) {
+                                    server_log("vision error: %s", enc_err.c_str());
+                                    r.error = enc_err.empty() ? "failed to decode/encode image" : enc_err;
+                                    r.error_code = "vision_error";
+                                }
+                                return r;
                             }
                             layouts.push_back({e->merged_h, e->merged_w});
                             encoded.push_back(std::move(e));
                         }
                     }
-                    chat_user_mm(tok, m, vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id,
+                    auto render = m.role == "user" ? chat_user_mm : chat_tool_result_mm;
+                    render(tok, m, vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id,
                                  layouts, img_cursor, ids, tail_refs);
                 } else if (m.role == "assistant") {
                     chat_assistant(tok, m, ids);
-                } else {
-                    chat_tool_result(tok, m.content, ids);
                 }
             }
+            if (msgs.back().role != "assistant") chat_append_no_think(tok, effort, ids);
+            if (ids.size() >= (size_t)eng->options().max_ctx) {
+                RunResult r;
+                r.n_prompt = (int)ids.size();
+                r.finish_reason = "length";
+                r.cache_mode = "overflow";
+                r.error = "prompt length (" + std::to_string(ids.size()) +
+                          " tokens) exceeds max_context_length (" + std::to_string(eng->options().max_ctx) + ")";
+                r.error_code = "context_length_exceeded";
+                return r;
+            }
+            radix.kv_has_images = true;
             std::vector<const f32*> embed_ov(ids.size(), nullptr);
             const int dim = vision->text_dim();
             for (const auto& r : tail_refs) {
@@ -969,8 +1059,14 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
                 if (p.kind == ContentPart::IMAGE) {
                     auto e = encode_image_cached(p, enc_err, tele, is_cancelled, on_prefill_progress);
                     if (!e) {
-                        server_log("vision error: %s", enc_err.c_str());
-                        RunResult r; r.finish_reason = "stop"; return r;
+                        RunResult r;
+                        r.finish_reason = "stop";
+                        if (!(is_cancelled && is_cancelled()) && !(stop_flag && stop_flag->load())) {
+                            server_log("vision error: %s", enc_err.c_str());
+                            r.error = enc_err.empty() ? "failed to decode/encode image" : enc_err;
+                            r.error_code = "vision_error";
+                        }
+                        return r;
                     }
                     layouts.push_back({e->merged_h, e->merged_w});
                     encoded.push_back(std::move(e));
@@ -980,6 +1076,16 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         std::vector<PromptEmbedRef> refs;
         std::vector<int> ids = build_prompt_mm(tok, msgs, effort, vc.image_token_id, vc.image_break_token_id,
                                                vc.image_end_token_id, layouts, refs, tools_json);
+        if (ids.size() >= (size_t)eng->options().max_ctx) {
+            RunResult r;
+            r.n_prompt = (int)ids.size();
+            r.finish_reason = "length";
+            r.cache_mode = "overflow";
+            r.error = "prompt length (" + std::to_string(ids.size()) +
+                      " tokens) exceeds max_context_length (" + std::to_string(eng->options().max_ctx) + ")";
+            r.error_code = "context_length_exceeded";
+            return r;
+        }
         std::vector<const f32*> embed_ov(ids.size(), nullptr);
         const int dim = vision->text_dim();
         for (const auto& r : refs) {
@@ -991,8 +1097,9 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         std::string mode;
         size_t common = pre_ids.empty()
                             ? (radix.clear(eng.get()), mode = "cold-reset", (size_t)0)
-                            : radix.resolve_prefix_ids(*eng, pre_ids, true, mode);
+                            : radix.resolve_prefix_ids(*eng, pre_ids, true, mode, /*allow_full_match=*/true);
         if (common > first_img) common = first_img;
+        radix.kv_has_images = true;
         return run_with_prefix(ids, common, mode, sp, max_new, false, tele, on_token,
                                on_prefill_progress, is_cancelled, 0, embed_ov.data());
     }
@@ -1000,6 +1107,16 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
     size_t common = 0;
     std::string mode;
     std::vector<int> ids = radix.resolve_chat(*eng, tok, eos_id, msgs, effort, tools_json, common, mode);
+    if (mode == "overflow" || ids.size() >= (size_t)eng->options().max_ctx) {
+        RunResult r;
+        r.n_prompt = (int)ids.size();
+        r.finish_reason = "length";
+        r.cache_mode = "overflow";
+        r.error = "prompt length (" + std::to_string(ids.size()) +
+                  " tokens) exceeds max_context_length (" + std::to_string(eng->options().max_ctx) + ")";
+        r.error_code = "context_length_exceeded";
+        return r;
+    }
     size_t sys_anchor = 0;
     if (radix.opts.enabled && common == 0 &&
         ((!msgs.empty() && msgs[0].role == "system") || !tools_json.empty())) {

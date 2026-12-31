@@ -28,7 +28,7 @@ std::string dump_safe(const nljson& j) {
 
 } // namespace
 
-Telemetry* g_tele = nullptr;
+std::atomic<Telemetry*> g_tele{nullptr};
 
 std::string json_escape(std::string_view s) {
     std::string dumped = nljson(std::string(s)).dump(-1, ' ', false, nljson::error_handler_t::replace);
@@ -41,7 +41,11 @@ std::string json_escape(std::string_view s) {
 std::string now_hms() {
     time_t t = time(nullptr);
     struct tm tm_buf{};
+#ifdef _WIN32
+    localtime_s(&tm_buf, &t);
+#else
     localtime_r(&t, &tm_buf);
+#endif
     char buf[16];
     snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
     return buf;
@@ -57,8 +61,8 @@ void server_log(const char* fmt, ...) {
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
     fprintf(stderr, "%s\n", buf);
     fflush(stderr);
-    if (g_tele) {
-        g_tele->append_log(now_hms() + "  " + buf);
+    if (auto* tele = g_tele.load()) {
+        tele->append_log(now_hms() + "  " + buf);
     }
 }
 

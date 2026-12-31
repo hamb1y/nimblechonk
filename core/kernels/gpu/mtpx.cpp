@@ -40,7 +40,7 @@ __device__ __forceinline__ bool load32(const float* p, float* x) {
 #define W2_OFF ((size_t)H * (L / 32) * 9)
 #define W2_CODES ((size_t)L * (H / 32) * 8)
 // block: pair p, R1 rows of W1; thread t: input columns 32 t .. 32 t + 31
-extern "C" __global__ void mx_1(const List* __restrict__ pl, const float* __restrict__ r, float* __restrict__ g, float clamp) {
+extern "C" __global__ void __launch_bounds__(32 * NW1) mx_1(const List* __restrict__ pl, const float* __restrict__ r, float* __restrict__ g, float clamp) {
     __shared__ float red[R1][NW1];
     const int nb = (H + R1 - 1) / R1, p = blockIdx.x / nb, r0 = (blockIdx.x - p * nb) * R1, t = threadIdx.x;
     if (p >= pl->total) return;
@@ -74,7 +74,7 @@ extern "C" __global__ void mx_1(const List* __restrict__ pl, const float* __rest
     }
 }
 // block: R2 rows of the output, the pairs one after the other; thread t: hidden units 32 t .. 32 t + 31
-extern "C" __global__ void mx_2(const List* __restrict__ pl, const float* __restrict__ g, float* __restrict__ z) {
+extern "C" __global__ void __launch_bounds__(32 * NW2) mx_2(const List* __restrict__ pl, const float* __restrict__ g, float* __restrict__ z) {
     __shared__ float red[R2][NW2];
     const int r0 = blockIdx.x * R2, t = threadIdx.x, n = pl->total;
     const bool in = t < H / 32;

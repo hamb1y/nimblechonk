@@ -46,6 +46,11 @@ namespace nc::gpu {
 
 // ---------------------------------------------------------------------------------------------- kernel sources
 static const char* COMMON_SRC = R"CUDA(
+#ifdef NC_HIP
+// Keep FMAs within each lane's dot product. The batched kernel spells out the
+// shuffle tree as separate additions, which must not fuse with those products.
+#pragma clang fp contract(on)
+#endif
 __device__ __forceinline__ float wsum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
@@ -508,14 +513,21 @@ extern "C" __global__ void attn_score(const float* __restrict__ iq, const float*
     if (j0 >= L) return;
     const int cnt = (L - j0 < SJ) ? L - j0 : SJ;
     __shared__ float sIQ[IH * ID];
+    // Many short heads can fit the query but not the weights alongside it.
+    // Budget 48 KiB including the histogram, FP8 table and reduction scratch.
+#define SCORE_W_SH (IH * (ID + 1) + NB + 256 + NWARP <= 12288)
+#if SCORE_W_SH
     __shared__ float sW[IH];
+#endif
     __shared__ unsigned sHist[NB];
 #if FP8
     __shared__ float sLut[256];                          // value of every E4M3 code
     for (int x = t; x < 256; x += AT) sLut[x] = dec8((unsigned)x);
 #endif
     for (int x = t; x < IH * ID; x += AT) sIQ[x] = iq[(size_t)i * IH * ID + x];
+#if SCORE_W_SH
     for (int g = t; g < IH; g += AT) sW[g] = ikw[(size_t)i * IKSTR + ID + g] * (1.0f / sqrtf((float)(ID * IH)));
+#endif
     if (hist) for (int b = t; b < NB; b += AT) sHist[b] = 0u;
     __syncthreads();
 #if FP8Q
@@ -607,7 +619,12 @@ extern "C" __global__ void attn_score(const float* __restrict__ iq, const float*
             float s = 0.0f;
             for (int e = 0; e < IDPL; e++) { const int d = KDIM(lane, e); if (d < ID) s += kv[e] * sIQ[g * ID + d]; }
             s = wsum(s);
-            sc += sW[g] * fmaxf(s, 0.0f);
+#if SCORE_W_SH
+            const float weight = sW[g];
+#else
+            const float weight = ikw[(size_t)i * IKSTR + ID + g] * (1.0f / sqrtf((float)(ID * IH)));
+#endif
+            sc += weight * fmaxf(s, 0.0f);
         }
         if (lane == 0) {
 #if FP8
@@ -619,6 +636,7 @@ extern "C" __global__ void attn_score(const float* __restrict__ iq, const float*
         }
     }
 #endif
+#undef SCORE_W_SH
     if (hist) {
         __syncthreads();
         unsigned* H = hist + (size_t)i * 3 * NB;
@@ -841,8 +859,12 @@ extern "C" __global__ void attn_sel_write(const float* __restrict__ score, const
 )CUDA";
 
 // ---------------------------------------------------------------------------------------------- host side
-static const int ATT_THREADS = 256;      // threads per block of every kernel but attn_select
+static const int ATT_THREADS = 256;
+#ifdef NC_HIP
+static const int SEL_THREADS = ATT_THREADS;  // one thread per radix bucket, within HIP's default workgroup bound
+#else
 static const int SEL_THREADS = 1024;     // threads of the single block per batch row of attn_select
+#endif
 static const int NBLK_TARGET = 64;       // attention blocks per batch row aimed at (about one per SM)
 static const int SCORE_BLOCKS = 256;     // scoring / selection blocks per batch row aimed at
 static const int SBMAX = SCORE_BLOCKS;   // most blocks per batch row of the scoring grid
@@ -1036,7 +1058,12 @@ static AttShared* get_shared(const AttDims& d, int max_ctx, const AttOpts& o) {
     AttShared* s = new AttShared;
     s->key = key;
     std::string src = std::string(COMMON_SRC) + ATT_SRC;
+#ifdef NC_HIP
+    // Use the 256-thread cached path instead of a 32-wave workgroup on RDNA.
+    const bool wide = false;
+#else
     const bool wide = o.fp8 && jmax <= 32 && d.head_dim % 4 == 0 && d.head_dim <= 256 && d.heads * d.head_dim <= 4096;
+#endif
     std::vector<std::string> mdefs = defs;
     mdefs.push_back(strf("WIDE=%d", wide ? 1 : 0));
     Module* m = compile("attn", src.c_str(), mdefs);

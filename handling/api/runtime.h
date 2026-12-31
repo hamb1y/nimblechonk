@@ -29,10 +29,14 @@ struct RunResult {
     int n_prompt = 0;
     int n_cached = 0;
     int n_gen = 0;
+    size_t pre_gen_pos = 0;
+    int pre_gen_last_tok = -1;
     double t_prefill = 0.0;
     double t_gen = 0.0;
     std::string finish_reason = "length";
     std::string cache_mode = "cold-reset";
+    std::string error;
+    std::string error_code;
     bool hit_eos = false;
     Tiers::Stats t0, t1, t2;
 };

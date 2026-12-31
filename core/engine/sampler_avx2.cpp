@@ -1,5 +1,6 @@
 // sampler_avx2.cpp — AVX2 argmax and min_p filter scan (compiled with -march=x86-64-v3).
 // Matches sampler_avx512 bit for bit for all inputs (NaN, +-inf, +-0, subnormals, ties).
+#include <bit>
 #include "sampler_avx2.h"
 
 #include <cmath>
@@ -30,7 +31,7 @@ int sampler_argmax_avx2(const f32* x, int n) {
     const __m256 vm = _mm256_set1_ps(mx);
     for (i = 0; i + 8 <= n; i += 8) {
         const unsigned k = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x + i), vm, _CMP_EQ_OQ));
-        if (k) return i + (int)__builtin_ctz(k);
+        if (k) return i + (int)std::countr_zero(k);
     }
     for (; i < n; i++) if (x[i] == mx) return i;
     return -1;      // every logit is NaN
@@ -48,7 +49,7 @@ void sampler_filter_scan_avx2(const f32* logits, int n, f32 T, bool scale, f32 t
         if (!k) continue;
         _mm256_store_ps(tmp, v);
         for (unsigned kk = k; kk; kk &= kk - 1) {
-            int j = __builtin_ctz(kk);
+            int j = std::countr_zero(kk);
             ids.push_back(i + j);
             out_l.push_back(tmp[j]);
         }

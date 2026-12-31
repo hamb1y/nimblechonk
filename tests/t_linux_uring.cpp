@@ -155,7 +155,13 @@ static double run_async_batch(plat::FileHandle fh, plat::AsyncIoQueue& q,
 }
 
 int main() {
-    const std::string path = "/tmp/chonk_uring_test.bin";
+#ifdef _WIN32
+    const auto temp = plat::get_env("TEMP");
+    const std::string dir = temp.empty() ? plat::current_dir() : temp;
+#else
+    const std::string dir = "/tmp";
+#endif
+    const std::string path = dir + "/chonk_uring_test_" + std::to_string(plat::current_process_id()) + ".bin";
     const size_t kBaseSize = 32u << 20; // 32 MiB
 
     // 1. Create 32 MiB deterministic test file

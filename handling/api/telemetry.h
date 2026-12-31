@@ -163,7 +163,7 @@ struct Telemetry {
     std::string to_logs_json();
 };
 
-extern Telemetry* g_tele;
+extern std::atomic<Telemetry*> g_tele;
 void server_log(const char* fmt, ...);
 
 } // namespace nc

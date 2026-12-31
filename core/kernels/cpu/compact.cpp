@@ -2,6 +2,7 @@
 // compact expert record. The SIMD kernels are in avx512/, avxvnni/ and avx2/ (their own translation units); alt_kernel()
 // selects one of them.
 #define NOMINMAX
+#include <bit>
 #include "compact.h"
 #include "canon.h"
 #include "expert_kernel.h"
@@ -308,7 +309,7 @@ bool validate(const u8* cxr, size_t len, std::string* why) {
     int cnt = 0;
     for (int u = 0; u < NTASK; u++) {
         if (rd16(cxr + PREFIX_OFF + 2 * u) != cnt) return fail("prefix table disagrees with the mask");
-        cnt += __builtin_popcountll(rd64(cxr + MASK_OFF + 8 * u));
+        cnt += std::popcount(rd64(cxr + MASK_OFF + 8 * u));
     }
     if (cnt != h.n_live || rd16(cxr + PREFIX_OFF + 2 * NTASK) != cnt) return fail("mask population != n_live");
     for (u32 p = PREFIX_OFF + 2 * (NTASK + 1); p < SOFF_OFF; p++) if (cxr[p]) return fail("prefix padding not zero");
@@ -345,7 +346,7 @@ bool validate(const u8* cxr, size_t len, std::string* why) {
     for (int u = 0; u < NTASK; u++) {
         if (rd32(cxr + SOFF_OFF + 4 * u) != sp) return fail("scale offset table disagrees with the units");
         const u64 m = rd64(cxr + MASK_OFF + 8 * u);
-        const int n = __builtin_popcountll(m);
+        const int n = std::popcount(m);
         for (int g0 = 0; g0 < n; g0 += 16) {
             size_t sz;
             if (!check_unit(sc + sp, NB1, n - g0 < 16 ? n - g0 : 16, &sz)) return fail("bad W1 scale unit");
@@ -382,7 +383,7 @@ void eval_canonical(const u8* cxr, const float* x, float* y, float* hout) {
     const u8* sc = cxr + h.scales_off;
     for (int u = 0; u < NTASK; u++) {
         const u64 m = rd64(cxr + MASK_OFF + 8 * u);
-        const int p0 = rd16(cxr + PREFIX_OFF + 2 * u), n = __builtin_popcountll(m);
+        const int p0 = rd16(cxr + PREFIX_OFF + 2 * u), n = std::popcount(m);
         int live[64], nn = 0;
         for (int k = 0; k < 64; k++) if (m >> k & 1) live[nn++] = 64 * u + k;
         const u8* tcd = cxr + CODES_OFF + 384ull * p0;
