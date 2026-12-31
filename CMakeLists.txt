@@ -14,7 +14,6 @@ endif()
 set(NC_INCLUDES
     ${CMAKE_SOURCE_DIR}/core
     ${CMAKE_SOURCE_DIR}/core/kernels/cpu
-    ${CMAKE_SOURCE_DIR}/core/kernels/gpu
     ${CMAKE_SOURCE_DIR}/handling
     ${CMAKE_SOURCE_DIR}/core/prefill
     ${CMAKE_SOURCE_DIR}/third_party
@@ -124,10 +123,8 @@ endif()
 file(GLOB NC_CORE_SRCS CONFIGURE_DEPENDS
     core/common/*.cpp
     core/load/*.cpp
-    core/kernels/gpu/*.cpp
-    core/kernels/gpu/blackwell/*.cpp
-    core/kernels/gpu/ada/*.cpp
-    core/kernels/gpu/ampere/*.cpp
+    core/gpu/*.cpp
+    core/gpu/kernels/*.cpp
     core/kernels/cpu/*.cpp
     core/kernels/cpu/avx512/*.cpp
     core/kernels/cpu/avxvnni/*.cpp
@@ -143,6 +140,7 @@ file(GLOB NC_CORE_SRCS CONFIGURE_DEPENDS
 add_library(nc_core STATIC ${NC_CORE_SRCS})
 target_include_directories(nc_core PUBLIC ${NC_INCLUDES})
 target_compile_options(nc_core PRIVATE ${NC_COMMON_FLAGS})
+include(cmake/Gpu.cmake)
 nc_apply_arch_flags(nc_core)
 if(WIN32)
     find_package(PNG REQUIRED)
@@ -227,12 +225,15 @@ if(NOT WIN32)
     target_link_libraries(t_handling PRIVATE nc_handling)
 endif()
 
-include(cmake/Hip.cmake)
-
 include(CTest)
 if(BUILD_TESTING)
     add_test(NAME platform_io COMMAND t_linux_uring)
     add_test(NAME compact_cpu COMMAND t_compact)
+    add_executable(t_gpu_backend tests/t_gpu_backend.cpp)
+    target_link_libraries(t_gpu_backend PRIVATE nc_core)
+    target_compile_options(t_gpu_backend PRIVATE ${NC_COMMON_FLAGS})
+    nc_apply_arch_flags(t_gpu_backend)
+    add_test(NAME gpu_backend COMMAND t_gpu_backend ${NC_VENDOR})
     add_test(NAME hip_targets COMMAND t_hip_target)
     if(NOT WIN32)
         add_test(NAME handling_unit COMMAND t_handling --no-network)

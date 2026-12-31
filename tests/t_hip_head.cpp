@@ -7,8 +7,8 @@
 #include <vector>
 
 #include "load/dense.h"
-#include "kernels/gpu/head2.h"
-#include "kernels/gpu/small.h"
+#include "gpu/kernels/head2.h"
+#include "gpu/kernels/small.h"
 
 using namespace nc;
 

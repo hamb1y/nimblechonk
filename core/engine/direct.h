@@ -18,7 +18,7 @@
 #include <mutex>
 #include <unordered_map>
 
-#include "kernels/gpu/expert.h"
+#include "gpu/kernels/expert.h"
 #include "load/dense.h"
 #include "provider.h"
 

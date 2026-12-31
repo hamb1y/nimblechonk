@@ -4,7 +4,7 @@ A complete technical reference of every compute, memory, storage, vision, and ca
 
 ---
 
-## 1. GPU Compute & Quantization (`core/kernels/gpu/`)
+## 1. GPU Compute & Quantization (`core/gpu/`)
 
 - **Runtime GPU-Architecture Kernel Dispatch (`gpu/{blackwell,ada,ampere}`):** Separates architecture-tuned CUDA/NVRTC kernels by SM generation (`sm_120` Blackwell, `sm_89` Ada, `sm_86` Ampere) and selects optimal paths automatically at boot.
 - **BF16 Tensor Core Layer-Major Prefill (`pexp.cpp` + `gemm_tc`):** Uses `mma.m16n8k16` BF16 Tensor Core GEMMs for MXFP4 routed experts plus coalesced `K_FP8`, `K_BF16`, and `K_P12` dense projections. Sustains **3,184 tok/s @ 33K** and **3,170 tok/s @ 66K** on RTX 5070 Ti 16 GB with **100% verbatim buried-needle recall**.

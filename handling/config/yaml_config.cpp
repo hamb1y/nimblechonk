@@ -1,3 +1,4 @@
+#include "gpu/policy.h"
 // yaml_config.cpp — Zero-dependency nested YAML parser and serializer for NimbleChonk.
 #include "config/yaml_config.h"
 
@@ -663,10 +664,7 @@ void apply_cli_overrides(NimbleConfig& cfg, const std::map<std::string, std::str
     if (has("no-update-check")) cfg.updates.check_on_startup = false;
     if (has("extended-telemetry")) cfg.telemetry.extended = as_bool("extended-telemetry");
     if (has("stats-url")) cfg.telemetry.endpoint = str("stats-url");
-#ifdef NC_HIP
-    // Report the effective launch mode even when reusing a CUDA config.
-    cfg.core.graphs = false;
-#endif
+    if (!gpu::supports_graphs()) cfg.core.graphs = false;
 }
 
 std::string dump_yaml_config(const NimbleConfig& c, const std::string& source_note) {

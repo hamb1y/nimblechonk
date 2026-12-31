@@ -1,5 +1,5 @@
 // Compare layer-major ingestion with one-token decode across the dense/sparse transition.
-#include "kernels/gpu/attnb.h"
+#include "gpu/kernels/attnb.h"
 
 using namespace nc;
 using namespace nc::gpu;

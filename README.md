@@ -10,7 +10,7 @@ Linux with NVIDIA CUDA remains the default build. The published benchmarks below
 | AMD RDNA 3 and 4, plus RX 6800 (`gfx1030`) | [Experimental Linux HIP build](docs/hip.md) with ROCm, HIPRTC and wave32 |
 | Windows x64 with NVIDIA | [Preliminary Windows build](docs/WINDOWS.md) with Visual Studio 2022, clang-cl, Ninja and vcpkg |
 
-See the [v1.4 release notes](CHANGELOG.md) for configuration migration and verification.
+See the [GPU backend layout](docs/GPU_BACKENDS.md) and [v1.4 release notes](CHANGELOG.md) for configuration migration and verification.
 
 ### One-Line Install (Linux)
 

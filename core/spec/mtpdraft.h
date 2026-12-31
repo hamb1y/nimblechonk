@@ -20,11 +20,11 @@
 #include <functional>
 #include <vector>
 
-#include "kernels/gpu/attn.h"
-#include "kernels/gpu/expert.h"
-#include "kernels/gpu/linear.h"
-#include "kernels/gpu/mtpg.h"
-#include "kernels/gpu/mtpx.h"
+#include "gpu/kernels/attn.h"
+#include "gpu/kernels/expert.h"
+#include "gpu/kernels/linear.h"
+#include "gpu/kernels/mtpg.h"
+#include "gpu/kernels/mtpx.h"
 #include "load/dense.h"
 #include "prefill/prefill.h"
 #include "engine/sampler.h"

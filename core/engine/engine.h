@@ -25,7 +25,7 @@
 #include <thread>
 #include <vector>
 
-#include "kernels/gpu/expert.h"
+#include "gpu/kernels/expert.h"
 #include "load/dense.h"
 #include "provider.h"
 
@@ -35,7 +35,7 @@ namespace nc {
 namespace gpu {
 struct GdpCore;       // src/gpu/gdp.h
 struct AttCore;       // src/gpu/attn.h
-struct VramBudgetRule;   // src/gpu/vram.h
+struct VramBudgetRule;   // src/gpu/memory.h
 }
 
 class MtpDraft;          // src/model/mtpdraft.h
@@ -68,7 +68,7 @@ struct EngineOptions {
     size_t vram_reserve = (size_t)1024 << 20;    // vram_slots = -1: VRAM left free (desktop, driver); also ensure_free()'s
                                                  // default. Was 512 MB until the 18 Dec display-driver timeout.
     int vram_slots_max = 1 << 30;
-    // The slab and the growing caches follow the memory that is physically free on the card (gpu/vram.h) and leave this many
+    // The slab and the growing caches follow the memory that is physically free on the card (gpu/memory.h) and leave this many
     // bytes of it to everybody else; chunks go back between two tokens when less is free. 0 = off: vram_reserve by
     // cuMemGetInfo (also without NVML, during Engine::ingest and while VRAM is borrowed). At most kPhysExtra beyond what
     // vram_reserve alone would give.
@@ -257,7 +257,7 @@ struct EngineOptions {
     // above then runs only where ExpertProvider::long_prompt() is true. No value depends on it. The copy of the routers is made at
     // construction; without the VRAM for it: off. Changeable between steps (set_late_lookahead).
     bool late_lookahead = false;
-    // Weight run-ahead (gpu/cuda.h): which small kernels prefetch the weights that the next matrix products read into the
+    // Weight run-ahead (gpu/backend.h): which small kernels prefetch the weights that the next matrix products read into the
     // GPU's L2 while they run (hints: no value depends on them). Bits: 1 the doorbell gate while it waits (up projection,
     // next router, head of the next mixer matrix), 2 the residual pass behind up (next router), 4 the router readback (the head of the mixer matrix),
     // 8 the GDP step (its output projection), 16 the residual pass behind the mixer (first matrix of the shared expert).

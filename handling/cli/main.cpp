@@ -1,9 +1,6 @@
 // main.cpp — Clean NimbleChonk CLI: serve | run | bench | sweep | config
 #include <signal.h>
-#ifdef NC_HIP
-#include <hip/hip_runtime_api.h>
-#include "kernels/gpu/hip_target.h"
-#endif
+#include "gpu/backend.h"
 
 #include <atomic>
 #include <cerrno>
@@ -25,7 +22,7 @@
 #include "common/program_dir.h"
 #include "common/version.h"
 #include "config/yaml_config.h"
-#include "kernels/gpu/graph.h"
+#include "gpu/graph.h"
 #include "platform/fs.h"
 #include "platform/mem.h"
 #include "telemetry/reporter.h"
@@ -451,25 +448,7 @@ static int cmd_doctor(const NimbleConfig& cfg, const std::string& cfg_src, const
     }
     printf("  GPU:\n");
     fflush(stdout);
-#ifdef NC_HIP
-    // Query the same visible device the engine uses, without requiring a separate management utility.
-    hipDeviceProp_t props{};
-    size_t free_bytes = 0, total_bytes = 0;
-    hipError_t err = hipGetDeviceProperties(&props, 0);
-    if (err == hipSuccess) err = hipMemGetInfo(&free_bytes, &total_bytes);
-    if (err == hipSuccess) {
-        int gen = gpu::hip_generation(props.gcnArchName, props.warpSize);
-        if (gen) printf("    HIP target: RDNA %d (experimental)\n", gen);
-        else printf("    Unsupported HIP target or wave size\n");
-        printf("    HIP: %s (%s, wave%d), %.0f MiB total, %.0f MiB free\n", props.name, props.gcnArchName,
-               props.warpSize, total_bytes / 1048576.0, free_bytes / 1048576.0);
-    } else {
-        printf("    HIP device 0 unavailable: %s\n", hipGetErrorString(err));
-    }
-#else
-    int rc = system((std::string("nvidia-smi --query-gpu=name,driver_version,memory.total,memory.free --format=csv,noheader") + discard_stderr).c_str());
-    if (rc != 0) printf("    (nvidia-smi unavailable)\n");
-#endif
+    gpu::print_device_report();
     printf("  Telemetry:  %s | extended=%s | endpoint=%s\n",
            cfg.telemetry.offline ? "offline" : "online",
            cfg.telemetry.extended ? "on" : "off",

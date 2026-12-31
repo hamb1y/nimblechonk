@@ -1,6 +1,5 @@
 // engine.cpp — trunk orchestration (see engine.h). The schedule of step() is DESIGN.md §2 / spec 02 §7.
 #include "engine.h"
-#include "platform/dl.h"
 #include "platform/mem.h"
 #include <functional>
 #include "spec/mtpdraft.h"
@@ -16,16 +15,16 @@
 #include <stdexcept>
 #include <unordered_map>
 
-#include "kernels/gpu/attn.h"
-#include "kernels/gpu/gdp.h"
-#include "kernels/gpu/gemm.h"
-#include "kernels/gpu/graph.h"
-#include "kernels/gpu/head2.h"
-#include "kernels/gpu/headdraft.h"
-#include "kernels/gpu/linear.h"
-#include "kernels/gpu/mix11.h"
-#include "kernels/gpu/small.h"
-#include "kernels/gpu/vram.h"
+#include "gpu/kernels/attn.h"
+#include "gpu/kernels/gdp.h"
+#include "gpu/kernels/gemm.h"
+#include "gpu/graph.h"
+#include "gpu/kernels/head2.h"
+#include "gpu/kernels/headdraft.h"
+#include "gpu/kernels/linear.h"
+#include "gpu/kernels/mix11.h"
+#include "gpu/kernels/small.h"
+#include "gpu/memory.h"
 #include "prefill/prefill.h"
 
 namespace nc {

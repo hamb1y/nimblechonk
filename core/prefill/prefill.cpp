@@ -7,11 +7,11 @@
 #include <mutex>
 #include <thread>
 
-#include "kernels/gpu/mix11.h"
+#include "gpu/kernels/mix11.h"
 #include "engine/engine.h"     // nc::route_topk: the engine's own routing function
 #include "pf_io.h"
 #include "platform/cpu.h"
-#include "platform/dl.h"
+#include "gpu/backend.h"
 
 namespace nc::prefill {
 
@@ -378,23 +378,12 @@ struct Prefill::Impl {
     std::unique_lock<std::mutex> rlock() { return iot.joinable() ? std::unique_lock<std::mutex>(rmu) : std::unique_lock<std::mutex>(); }
     void io_kick() { if (reader) reader->wake(); }
     void io_start() {
-#ifdef NC_HIP
+        auto bind = gpu::capture_worker_context();
+        if (!bind) return;
         io_quit = false;
-        iot = std::thread([this] {
+        iot = std::thread([this, bind] {
             plat::unpin_current_thread();
-            gpu::use_context();     // stage on the pass's copy stream; pexp_stage orders reuse with per-slot events
-#else
-        typedef int(NC_STDCALL * Ctx)(void*);
-        const plat::LibHandle dll = plat::dl_open("nvcuda");
-        const Ctx get = dll ? (Ctx)plat::dl_sym(dll, "cuCtxGetCurrent") : nullptr;
-        const Ctx set = dll ? (Ctx)plat::dl_sym(dll, "cuCtxSetCurrent") : nullptr;
-        void* ctx = nullptr;
-        if (!get || !set || get(&ctx) || !ctx) return;          // the pass's thread serves the reads itself
-        io_quit = false;
-        iot = std::thread([this, set, ctx] {
-            plat::unpin_current_thread();
-            if (set(ctx)) die("prefill: the I/O thread cannot use the CUDA context");
-#endif
+            bind();
             std::unique_lock<std::mutex> lk(rmu);
             while (!io_quit) {
                 const u64 n0 = handed;

@@ -10,7 +10,7 @@
 #include <mutex>
 #include <thread>
 
-#include "kernels/gpu/cuda.h"
+#include "gpu/backend.h"
 #include "platform/cpu.h"
 #include "platform/io.h"
 #include "platform/platform.h"

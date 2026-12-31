@@ -9,8 +9,8 @@
 
 #include "expfile/expfile2.h"
 #include "kernels/cpu/compact.h"
-#include "kernels/gpu/gemm.h"
-#include "kernels/gpu/graph.h"
+#include "gpu/kernels/gemm.h"
+#include "gpu/graph.h"
 #include "engine/engine.h"
 #include "platform/mem.h"
 #include "mtpset.h"

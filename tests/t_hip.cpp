@@ -1,5 +1,5 @@
 // t_hip.cpp — exercise the same runtime compiler, device prelude and queues as the engine.
-#include "kernels/gpu/cuda.h"
+#include "gpu/backend.h"
 
 #include <atomic>
 #include <bit>

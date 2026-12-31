@@ -1,6 +1,6 @@
 // Real-device parity for the staged GDP scan and the mapped MoE doorbell.
-#include "kernels/gpu/gdp.h"
-#include "kernels/gpu/small.h"
+#include "gpu/kernels/gdp.h"
+#include "gpu/kernels/small.h"
 
 #include <atomic>
 

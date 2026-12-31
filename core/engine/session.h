@@ -55,8 +55,8 @@
 #include <string>
 #include <vector>
 
-#include "kernels/gpu/attn.h"
-#include "kernels/gpu/gdp.h"
+#include "gpu/kernels/attn.h"
+#include "gpu/kernels/gdp.h"
 
 namespace nc {
 

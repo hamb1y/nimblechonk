@@ -39,7 +39,7 @@ def main():
     if not args.library:
         parser.error("Specify the NVRTC shared library with --library or NC_NVRTC")
     lib = ct.CDLL(args.library)
-    source = (Path(__file__).resolve().parents[1] / "core/kernels/gpu/small.cpp").read_text(encoding="utf8")
+    source = (Path(__file__).resolve().parents[1] / "core/gpu/kernels/small.cpp").read_text(encoding="utf8")
     for target in args.targets:
         for kernel in ("CAND", "HINT"):
             check(lib, source, target, kernel)

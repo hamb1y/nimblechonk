@@ -9,13 +9,11 @@
 #include <mutex>
 
 #include "api/http_proto.h"
-#include "kernels/gpu/arch_dispatch.h"
-#ifdef NC_HIP
-#include "kernels/gpu/attn.h"
-#endif
-#include "kernels/gpu/cuda.h"
-#include "kernels/gpu/expert.h"
-#include "kernels/gpu/linear.h"
+#include "gpu/dispatch.h"
+#include "gpu/policy.h"
+#include "gpu/backend.h"
+#include "gpu/kernels/expert.h"
+#include "gpu/kernels/linear.h"
 #include "load/json.h"
 #include "platform/cpu.h"
 #include "platform/fs.h"
@@ -103,13 +101,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     if (cfg.memory.vram_gb > 0.0) {
         eo.vram_slots_max = (int)std::min<double>((double)n_exp, std::max(0.0, cfg.memory.vram_gb * 1e9 / (double)rec));
     }
-#ifdef NC_HIP
-    // An explicit count is still subject to the card's free memory, reserve and --vram-gb.
-    if (cfg.core.gpu_experts >= 0) eo.vram_slots_max = std::min(eo.vram_slots_max, cfg.core.gpu_experts);
-    eo.vram_headroom = std::max(eo.vram_headroom, eo.vram_floor);
-#else
-    if (cfg.core.gpu_experts >= 0) eo.vram_slots = cfg.core.gpu_experts;
-#endif
+    gpu::configure_engine(eo, cfg.core.gpu_experts, cfg.core.graphs);
 
     eo.verbose = !cfg.core.quiet;
     eo.sched = 1;
@@ -133,13 +125,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.ffn1 = cfg.core.ffn1;
     eo.slab_cols = true;
     eo.mix11 = true;
-#ifdef NC_HIP
-    eo.expert_tail = 3;      // stream/event overlap; the two-row tail and chained gates require CUDA graphs
-#else
-    eo.expert_tail = 7;
-    eo.graphs = cfg.core.graphs;
-    eo.chain_gates = true;
-#endif
+
     eo.late_lookahead = true;
     eo.bell = cfg.core.bell;
     eo.bell_limit_us = cfg.core.bell_limit_us;
@@ -150,28 +136,18 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
     eo.emb_cache = cfg.core.emb_cache;
     eo.mix0_cache = cfg.core.mix0_cache;
     eo.host_trim = true;
-#ifndef NC_HIP
-    eo.gpu_ahead = 21;
-    eo.gpu_ahead_mix_mb = 24;
-    eo.gpu_ahead_min_cpu = 6;
-    eo.gpu_reader_mb = 24;
-#endif
+
     eo.warm_guess = cfg.tiering.warm_guess;
     use_gpu_sample = cfg.core.gpu_sample;
     ingest_min = cfg.core.ingest_min_tokens;
 
     io.gemm_order = 1;
     io.io_graded = true;
-#ifdef NC_HIP
-    // Pinned staging memory is not reclaimable. Grade the reader before crossing the hard RAM floor.
-    io.host_keep_ram_gb = std::max(cfg.core.ingest_keep_ram_gb, ram_reserve_hard_gib);
-#else
-    io.host_keep_ram_gb = std::min(cfg.core.ingest_keep_ram_gb, 0.75);
-#endif
+    io.host_keep_ram_gb = gpu::ingest_limits(cfg.core.ingest_keep_ram_gb, ram_reserve_hard_gib).initial;
 
     gpu::init();
     if (eo.verbose) {
-        server_log("gpu kernels: %s (compiler target %s)", gpu::kernel_profile_desc().c_str(), gpu::arch_nvrtc_target().c_str());
+        server_log("gpu kernels: %s (compiler target %s)", gpu::kernel_profile_desc().c_str(), gpu::compiler_target().c_str());
         server_log("kernel cache: %s", gpu::kernel_cache_desc().c_str());
         server_log("dense weights: 12-bit packing %s", cfg.core.pack12 ? "ON" : "off");
         server_log("vram guardrails: hard floor %.0f MiB, soft reserve %.0f MiB",
@@ -240,22 +216,7 @@ void Runtime::init(const NimbleConfig& cfg, const std::string& exe_dir, const st
                                          : std::max(0.0, total_ram_gib - ram_reserve_soft_gib);
     ram_limit_gib = eff_ram_limit_gib;
     const double rest = (double)(n_exp - (size_t)eo.vram_slots) * (double)rec;
-#ifdef NC_HIP
-    // Each growing host cache is replaced before its old allocation can be freed. Leave room for
-    // the remaining rows and one overlapping allocation. Fixed-size caches are already resident.
-    size_t host_growth = 0, largest_cache = 0;
-    if (eo.kv_host_kv && eo.kv_fp8 && eng->kv_progressive()) {
-        const size_t rows = (size_t)std::max(0, eo.max_ctx - eng->kv_capacity());
-        for (const auto* att : eng->attn_cores()) {
-            const size_t stride = gpu::attn_kv8_stride(att);
-            host_growth += rows * stride;
-            largest_cache = std::max(largest_cache, (size_t)eo.max_ctx * stride);
-        }
-    }
-    const double extra_host_kv_gib = (double)(host_growth + largest_cache) / gib;
-#else
-    const double extra_host_kv_gib = cfg.memory.kv_host_kv ? 0.75 : 0.0;
-#endif
+    const double extra_host_kv_gib = gpu::host_kv_reserve_gib(*eng, eo);
     const double avail_ram = std::max(0.0, (double)ms.avail_phys - (ram_reserve_soft_gib + extra_host_kv_gib) * gib);
     const double cap_ram = std::max(0.0, (eff_ram_limit_gib - extra_host_kv_gib) * gib);
     double ram = std::min(cap_ram, avail_ram);
@@ -687,11 +648,8 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
     size_t first = 0;
     // Engine::ingest grades the reader and segment size against available RAM.
     const double mem_avail_gib = plat::mem_available_gib();
-#ifdef NC_HIP
-    const double ingest_min_avail_gib = ram_reserve_hard_gib;
-#else
-    const double ingest_min_avail_gib = std::min(0.75, ram_reserve_hard_gib);
-#endif
+    const auto limits = gpu::ingest_limits(io.host_keep_ram_gb, ram_reserve_hard_gib);
+    const double ingest_min_avail_gib = limits.minimum;
     const bool allow_ingest = (mem_avail_gib <= 0.0 || mem_avail_gib >= ingest_min_avail_gib);
 
     auto prefill_chunk = [&](size_t begin_idx, size_t end_idx) -> bool {
@@ -749,11 +707,7 @@ RunResult Runtime::run_with_prefix(const std::vector<int>& ids, size_t common, c
                 server_log("prefill: ingest attempt 1 returned %d/%d (%s) — retrying compact layer-major pass",
                            got, n_chunk, is.note.empty() ? "unknown reason" : is.note.c_str());
                 IngestOptions io_low = io_run;
-#ifdef NC_HIP
-                io_low.host_keep_ram_gb = ram_reserve_hard_gib;
-#else
-                io_low.host_keep_ram_gb = 0.35;
-#endif
+                io_low.host_keep_ram_gb = limits.retry;
                 io_low.segment = std::min(n_chunk, 8192);
                 is = IngestStats{};
                 got = eng->ingest(feed.data() + begin_idx, n_chunk, io_low, &is, ov_chunk);

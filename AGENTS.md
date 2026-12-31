@@ -19,7 +19,7 @@ This document explains how NimbleChonk is structured, how we build and verify ch
 NimbleChonk is a native **C++20 / CUDA / AVX-512 / AVX-VNNI / AVX2 / `io_uring`** inference engine and OpenAI-compatible server for **Mistral 5 Nano (95B-A7B)** on consumer hardware (16 GB VRAM + 30–32 GB RAM, 512K–1M context, zero-VRAM CPU Pixtral vision).
 
 ### Repository Layout
-- `core/` — Inference engine (`engine/`), tiered VRAM/RAM/NVMe manager (`tier/`), `expfile2` container (`expfile/`), prefill (`prefill/`), MTP speculative decoding (`spec/`), CPU Pixtral ViT (`vision/`), checkpoint loader (`load/`), and arch-separated kernels (`kernels/cpu/{avx512,avxvnni,avx2}/`, `kernels/gpu/{blackwell,hopper,ada,ampere}/`).
+- `core/` — Inference engine (`engine/`), tiered VRAM/RAM/NVMe manager (`tier/`), `expfile2` container (`expfile/`), prefill (`prefill/`), MTP speculative decoding (`spec/`), CPU Pixtral ViT (`vision/`), checkpoint loader (`load/`), and arch-separated kernels (`kernels/cpu/{avx512,avxvnni,avx2}/`, `gpu/{kernels,nvidia,amd}/`).
 - `core/platform/` — Cross-platform OS handler (Linux + Windows backends for async I/O, pinned/hugepage memory, CPU topology/affinity, dynamic loading, and direct-I/O files — **never add new Win32 shims**).
 - `handling/` — OpenAI HTTP/SSE API server (`api/`), Tekken tokenizer & chat template (`tokenizer/`), Radix KV cache (`radix/`), YAML config (`config/`), CLI (`cli/`), telemetry (`telemetry/`), auto-updater (`update/`), and SvelteKit 5 console (`web-svelte/`).
 - `third_party/` — Vetted, MIT/BSD single-header or vendored libraries (used by `handling/` for HTTP, SSE, JSON, etc. — do NOT hand-roll raw socket HTTP parsers or manual JSON string concatenation).

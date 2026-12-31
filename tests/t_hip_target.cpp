@@ -1,4 +1,4 @@
-#include "kernels/gpu/hip_target.h"
+#include "gpu/amd/hip_target.h"
 #include <cstdio>
 
 using namespace nc::gpu;

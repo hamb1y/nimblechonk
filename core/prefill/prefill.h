@@ -41,10 +41,10 @@
 #include <utility>
 #include <vector>
 
-#include "kernels/gpu/attnb.h"
-#include "kernels/gpu/gdp.h"
-#include "kernels/gpu/gemm.h"
-#include "kernels/gpu/pexp.h"
+#include "gpu/kernels/attnb.h"
+#include "gpu/kernels/gdp.h"
+#include "gpu/kernels/gemm.h"
+#include "gpu/kernels/pexp.h"
 #include "load/dense.h"
 
 namespace nc::prefill {

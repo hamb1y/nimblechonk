@@ -8,9 +8,9 @@
 #include <vector>
 
 #include "kernels/cpu/canon.h"
-#include "kernels/gpu/attn.h"
-#include "kernels/gpu/expert.h"
-#include "kernels/gpu/gemm.h"
+#include "gpu/kernels/attn.h"
+#include "gpu/kernels/expert.h"
+#include "gpu/kernels/gemm.h"
 
 using namespace nc;
 using Floats = std::vector<float>;
