@@ -189,16 +189,24 @@
           cp $src/assets/experts-topics.bin $out/assets/ 2>/dev/null || true
           # Note: Web frontend is built separately via 'nix build .#web'
           # Set RPATH on the binary to include all required library paths
-          nvrtcLib="${cudaPackages.cuda_nvrtc}/lib"
+          nvrtcLib="${cudaPackages.cuda_nvrtc.lib}/lib"
           liburingLib=$(pkg-config --variable=libdir liburing)
           libpngLib=$(pkg-config --variable=libdir libpng)
           libjpegLib=$(pkg-config --variable=libdir libjpeg)
           libwebpLib=$(pkg-config --variable=libdir libwebp)
           gccLib=$(g++ -print-file-name=libstdc++.so | xargs dirname)
           patchelf --set-rpath "\$ORIGIN/../lib:/run/opengl-driver/lib:$nvrtcLib:$liburingLib:$libpngLib:$libjpegLib:$libwebpLib:$gccLib" $out/bin/nimblechonk-bin
-          # Create wrapper with proper environment
-          printf '#!/bin/sh\n# Runtime wrapper for nimblechonk with proper CUDA paths\ncudatoolkit="%s"\nexport LD_LIBRARY_PATH="/run/opengl-driver/lib:%s/lib:$${LD_LIBRARY_PATH:-}"\nexport CUDA_HOME="%s"\nexport CUDA_TOOLKIT_ROOT_DIR="%s"\nexport CUDA_PATH="%s"\nexport NIMBLECHONK_DATA_DIR="/tmp/nimblechonk-$${USER:-user}"\nmkdir -p "$${NIMBLECHONK_DATA_DIR}/radix-cache"\nexport NIMBLECHONK_ASSETS_DIR="%s/assets"\nexport NIMBLECHONK_WEB_DIR="%s/share/nimblechonk/handling/web-svelte/build"\nexport PATH="%s/bin:$${PATH:-}"\nexec "%s/bin/nimblechonk-bin" "$$@"\n' "${cudaPackages.cuda_nvrtc}/.." "${cudaPackages.cuda_nvrtc}" "${cudaPackages.cuda_nvrtc}/.." "${cudaPackages.cuda_nvrtc}/.." "${cudaPackages.cuda_nvrtc}/.." "$out" "$out" "$out" "$out" > $out/bin/nimblechonk
-          chmod +x $out/bin/nimblechonk
+          # Create wrapper with proper environment using makeWrapper (avoids escaping issues)
+          makeWrapper $out/bin/nimblechonk-bin $out/bin/nimblechonk \
+            --set LD_LIBRARY_PATH "/run/opengl-driver/lib" \
+            --prefix LD_LIBRARY_PATH : "$nvrtcLib" \
+            --set CUDA_HOME "${cudaPackages.cuda_nvrtc}/.." \
+            --set CUDA_TOOLKIT_ROOT_DIR "${cudaPackages.cuda_nvrtc}/.." \
+            --set CUDA_PATH "${cudaPackages.cuda_nvrtc}/.." \
+            --set NIMBLECHONK_DATA_DIR "\${TMPDIR:-/tmp}/nimblechonk-\${USER:-user}" \
+            --set NIMBLECHONK_ASSETS_DIR "\$out/assets" \
+            --set NIMBLECHONK_WEB_DIR "\$out/share/nimblechonk/handling/web-svelte/build" \
+            --prefix PATH : "\$out/bin"
         '';
 
         # Formatting check (non-failing, just reports)
