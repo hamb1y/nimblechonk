@@ -76,7 +76,9 @@ def obj_for(src: pathlib.Path) -> pathlib.Path:
 
 def compile_one(src: pathlib.Path) -> tuple[pathlib.Path, int, str]:
     obj = obj_for(src)
-    arch = ["-march=x86-64-v3"] if src.name.endswith("_avx2.cpp") else ["-march=native"]
+    # Use NC_GENERIC_ARCH env var for generic sources, default to -march=native
+    generic_arch = os.environ.get("NC_GENERIC_ARCH", "-march=native").split()
+    arch = ["-march=x86-64-v3"] if src.name.endswith("_avx2.cpp") else generic_arch
     if obj.exists() and obj.stat().st_mtime > src.stat().st_mtime:
         wh = ROOT / "core/platform/windows.h"
         bp = ROOT / "build.py"

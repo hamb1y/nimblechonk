@@ -10,7 +10,8 @@
     # Project only supports x86_64-v3 (AVX2) - see README.md
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
-        pkgs = nixpkgs.legacyPackages.${system};
+        pkgs = import nixpkgs { system = system; config = { allowUnfree = true; }; };
+        cudaPackages = pkgs.cudaPackages;
 
         # Common build dependencies (Linux only: liburing, perf)
         buildDeps = with pkgs; [
@@ -28,8 +29,8 @@
           libjpeg_turbo.dev
           libwebp
           ccache
-          # CUDA support (optional, for GPU builds)
-          # Using nixpkgs' cudaPackages - may need nixpkgs.config.allowUnfree = true
+          # CUDA support (for GPU builds) - need nvrtc for runtime compilation
+          cudaPackages.cuda_nvrtc
           # cudaPackages.nvcc
           # cudaPackages.cudart
           # cudaPackages.cublas
@@ -40,7 +41,8 @@
         archFlags = "-march=x86-64-v3 -mtune=generic";
 
         # CMake config with explicit arch flags (bypasses nix cc-wrapper -march=native stripping)
-        cmakeFlags = "-DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=\"${archFlags}\" -DCMAKE_C_FLAGS=\"${archFlags}\"";
+        # Also set NC_GENERIC_ARCH for sources without dedicated SIMD path
+        cmakeFlags = "-DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=\"${archFlags}\" -DCMAKE_C_FLAGS=\"${archFlags}\" -DNC_GENERIC_ARCH=\"-march=x86-64-v3\"";
 
         # Development shell with all tools
         devShell = pkgs.mkShell {
@@ -61,16 +63,25 @@
             # Web frontend (SvelteKit)
             nodejs_22
             pnpm
+            # Wrapper for runtime paths
+            makeWrapper
           ]);
           shellHook = ''
             export CCACHE_DIR="$PWD/.ccache"
             export SCCACHE_DIR="$PWD/.sccache"
             export CMAKE_CXX_FLAGS="${archFlags}"
             export CMAKE_C_FLAGS="${archFlags}"
+            export NC_GENERIC_ARCH="-march=x86-64-v3"
+            export LD_LIBRARY_PATH="/run/opengl-driver/lib:''${LD_LIBRARY_PATH:-}"
+            # Add build directory to PATH if it exists
+            if [ -d "$PWD/build" ]; then
+              export PATH="$PWD/build:$PATH"
+            fi
             echo "🚀 NimbleChonk development shell ready"
-            echo "   Build with: cmake -B build -GNinja ${cmakeFlags} && cmake --build build"
+            echo '   Build with: cmake -B build -GNinja '"${cmakeFlags}"' && cmake --build build'
             echo "   Or use:     ./build.py"
             echo "   Web dev:    cd handling/web-svelte && pnpm install && pnpm dev"
+            echo "   Run server: nimblechonk serve"
           '';
         };
 
@@ -109,6 +120,7 @@
           # Override with explicit flags for consistency
           export CMAKE_CXX_FLAGS="${archFlags}"
           export CMAKE_C_FLAGS="${archFlags}"
+          export NC_GENERIC_ARCH="-march=x86-64-v3"
           python3 build.py
           mkdir -p $out/bin
           cp build/nimblechonk $out/bin/
@@ -150,7 +162,7 @@
 
         # Full distribution package (C++ only, web frontend built separately via .#web)
         package = pkgs.runCommand "nimblechonk" {
-          buildInputs = buildDeps;
+          buildInputs = buildDeps ++ (with pkgs; [ makeWrapper patchelf ]);
           src = self;
         } ''
           set -euo pipefail
@@ -164,15 +176,29 @@
           # Save native build directory before any cd
           nativeBuildDir=$PWD/build
           # Package everything
-          mkdir -p $out/bin $out/share/nimblechonk/handling/web-svelte
-          cp $nativeBuildDir/nimblechonk $out/bin/
+          mkdir -p $out/bin $out/share/nimblechonk/handling/web-svelte $out/assets $out/data
+          cp $nativeBuildDir/nimblechonk $out/bin/nimblechonk-bin
           cp $nativeBuildDir/xf_expfile $out/bin/
           cp $nativeBuildDir/xf_expfile2 $out/bin/
           cp $nativeBuildDir/ncx_stream_pack $out/bin/
           cp $nativeBuildDir/bench_dflash2 $out/bin/
           # Copy web assets to where the server expects them (relative to binary)
           cp -r $src/handling/web-svelte/build $out/share/nimblechonk/handling/web-svelte/
+          # Copy routing assets (experts-guess.bin, experts-topics.bin) for automatic lookup
+          cp $src/assets/experts-guess.bin $out/assets/ 2>/dev/null || true
+          cp $src/assets/experts-topics.bin $out/assets/ 2>/dev/null || true
           # Note: Web frontend is built separately via 'nix build .#web'
+          # Set RPATH on the binary to include all required library paths
+          nvrtcLib="${cudaPackages.cuda_nvrtc}/lib"
+          liburingLib=$(pkg-config --variable=libdir liburing)
+          libpngLib=$(pkg-config --variable=libdir libpng)
+          libjpegLib=$(pkg-config --variable=libdir libjpeg)
+          libwebpLib=$(pkg-config --variable=libdir libwebp)
+          gccLib=$(g++ -print-file-name=libstdc++.so | xargs dirname)
+          patchelf --set-rpath "\$ORIGIN/../lib:/run/opengl-driver/lib:$nvrtcLib:$liburingLib:$libpngLib:$libjpegLib:$libwebpLib:$gccLib" $out/bin/nimblechonk-bin
+          # Create wrapper with proper environment
+          printf '#!/bin/sh\n# Runtime wrapper for nimblechonk with proper CUDA paths\ncudatoolkit="%s"\nexport LD_LIBRARY_PATH="/run/opengl-driver/lib:%s/lib:$${LD_LIBRARY_PATH:-}"\nexport CUDA_HOME="%s"\nexport CUDA_TOOLKIT_ROOT_DIR="%s"\nexport CUDA_PATH="%s"\nexport NIMBLECHONK_DATA_DIR="/tmp/nimblechonk-$${USER:-user}"\nmkdir -p "$${NIMBLECHONK_DATA_DIR}/radix-cache"\nexport NIMBLECHONK_ASSETS_DIR="%s/assets"\nexport NIMBLECHONK_WEB_DIR="%s/share/nimblechonk/handling/web-svelte/build"\nexport PATH="%s/bin:$${PATH:-}"\nexec "%s/bin/nimblechonk-bin" "$$@"\n' "${cudaPackages.cuda_nvrtc}/.." "${cudaPackages.cuda_nvrtc}" "${cudaPackages.cuda_nvrtc}/.." "${cudaPackages.cuda_nvrtc}/.." "${cudaPackages.cuda_nvrtc}/.." "$out" "$out" "$out" "$out" > $out/bin/nimblechonk
+          chmod +x $out/bin/nimblechonk
         '';
 
         # Formatting check (non-failing, just reports)
