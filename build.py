@@ -76,14 +76,43 @@ def obj_for(src: pathlib.Path) -> pathlib.Path:
 
 def compile_one(src: pathlib.Path) -> tuple[pathlib.Path, int, str]:
     obj = obj_for(src)
-    arch = ["-march=x86-64-v3"] if src.name.endswith("_avx2.cpp") else ["-march=native"]
-    if obj.exists() and obj.stat().st_mtime > src.stat().st_mtime:
+    # Use NC_GENERIC_ARCH env var for generic sources, default to -march=native
+    generic_arch = os.environ.get("NC_GENERIC_ARCH", "-march=native").split()
+    
+    # Dedicated SIMD flags for specific sources
+    name = src.name
+    if name.endswith("_avx2.cpp"):
+        arch = ["-march=x86-64-v3"]
+    elif name.endswith("_avxvnni.cpp"):
+        arch = ["-march=x86-64-v3", "-mavxvnni"]
+    elif name == "bf16_gemm_avx512.cpp":
+        arch = ["-march=x86-64-v4", "-mavx512bf16"]
+    elif name.endswith("_avx512.cpp"):
+        arch = ["-march=x86-64-v4", "-mavx512vbmi", "-mavx512vnni"]
+    else:
+        arch = generic_arch
+
+    # Cache invalidation: check if arch flags changed (stamp file)
+    stamp = obj.with_suffix(".stamp")
+    current_arch = " ".join(arch)
+    if obj.exists() and stamp.exists():
+        if stamp.read_text().strip() == current_arch:
+            if obj.stat().st_mtime > src.stat().st_mtime:
+                wh = ROOT / "core/platform/windows.h"
+                bp = ROOT / "build.py"
+                if obj.stat().st_mtime > max(wh.stat().st_mtime, bp.stat().st_mtime):
+                    return (obj, 0, "")
+    elif obj.exists() and obj.stat().st_mtime > src.stat().st_mtime:
+        # Legacy object without stamp - check mtime only
         wh = ROOT / "core/platform/windows.h"
         bp = ROOT / "build.py"
         if obj.stat().st_mtime > max(wh.stat().st_mtime, bp.stat().st_mtime):
             return (obj, 0, "")
+
     cmd = [CXX, "-c", str(src), "-o", str(obj)] + arch + BASE_FLAGS
     r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 0:
+        stamp.write_text(current_arch)
     return (obj, r.returncode, r.stderr)
 
 

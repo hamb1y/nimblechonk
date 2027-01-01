@@ -57,7 +57,10 @@ set(NC_COMMON_FLAGS
     -include ${CMAKE_SOURCE_DIR}/core/platform/crt_compat.h
 )
 
-# Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avxvnni/* -> x86-64-v3 + AVX-VNNI, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI/BF16, else -march=native
+# Generic arch flag for sources without dedicated SIMD path (default: native, override with -DNC_GENERIC_ARCH for reproducible builds)
+set(NC_GENERIC_ARCH "-march=native" CACHE STRING "Arch flag for generic sources (default: native, use -march=x86-64-v3 for reproducible builds)")
+
+# Apply per-file SIMD flags: cpu/avx2/* -> -march=x86-64-v3, cpu/avxvnni/* -> x86-64-v3 + AVX-VNNI, cpu/avx512/* -> -march=x86-64-v4 + VBMI/VNNI/BF16, else NC_GENERIC_ARCH
 function(nc_apply_arch_flags target)
     get_target_property(srcs ${target} SOURCES)
     foreach(src ${srcs})
@@ -71,7 +74,7 @@ function(nc_apply_arch_flags target)
         elseif(src MATCHES "/avx512/" OR fname MATCHES "_avx512\\.cpp$")
             set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=x86-64-v4;-mavx512vbmi;-mavx512vnni")
         else()
-            set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-march=native")
+            set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "${NC_GENERIC_ARCH}")
         endif()
     endforeach()
 endfunction()
