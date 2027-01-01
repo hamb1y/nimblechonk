@@ -21,9 +21,13 @@
           python3
           git
           liburing
+          liburing.dev
           libpng
+          libpng.dev
           libjpeg_turbo
+          libjpeg_turbo.dev
           libwebp
+          libwebp.dev
           ccache
           # CUDA support (optional, for GPU builds)
           # Using nixpkgs' cudaPackages - may need nixpkgs.config.allowUnfree = true
