@@ -1,22 +1,145 @@
-BSD 3-Clause License
+Hamb License 1.0
+BSD 3-Clause + Attribution + No Major Commercial + Hard-Fork Notice
 
-Copyright (c) 2026, hamb1y
-Copyright (c) 2026, Straull
-All rights reserved.
+Copyright (c) 2026 hamb1y
+Portions copyright (c) 2026 Straull and other contributors under their
+respective licenses (see NOTICE).
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
+This License is based on the BSD 3-Clause License, with additional conditions.
+It is a source-available license and is not the BSD 3-Clause License.
 
-1. Redistributions of source code must retain the above copyright notice, this
-   list of conditions and the following disclaimer.
+1. DEFINITIONS
 
-2. Redistributions in binary form must reproduce the above copyright notice,
-   this list of conditions and the following disclaimer in the documentation
-   and/or other materials provided with the distribution.
+"Licensor" means hamb1y, the copyright holder of the Licensed Work.
 
-3. Neither the name of the copyright holder nor the names of its
-   contributors may be used to endorse or promote products derived from
-   this software without specific prior written permission.
+"Licensed Work" means the software, source code, documentation, and associated
+files distributed by Licensor under this License, excluding Third-Party
+Components (as defined in Section 4).
+
+"You" or "Your" means the individual or legal entity exercising rights under
+this License, together with its Affiliates where the context requires.
+
+"Affiliate" means any entity that directly or indirectly controls, is
+controlled by, or is under common control with You, where "control" means
+ownership of more than fifty percent (50%) of the voting interests or
+equivalent authority over the entity.
+
+"Derivative Work" means any work based on or derived from the Licensed Work,
+including modifications, translations, adaptations, and works that incorporate
+all or a substantial portion of the Licensed Work.
+
+"Commercial Offering" means either:
+  (a) distributing, licensing, sublicensing, selling, or otherwise making the
+      Licensed Work or a Derivative Work available to third parties for a fee
+      or other commercial consideration; or
+  (b) operating a product or service for third parties in which the Licensed
+      Work or a Derivative Work provides or enables functionality for a fee,
+      including hosted or API access to the Licensed Work or a Derivative Work.
+
+"Internal Use" means use of the Licensed Work or a Derivative Work within Your
+organization (or on Your behalf by contractors) for internal business,
+research, development, testing, accounting, analytics, or personal purposes,
+provided that the Licensed Work is not made available to third parties as part
+of a Commercial Offering. Internal Use is not a Commercial Offering.
+
+"Major Commercial Use" means a Commercial Offering by You or an Affiliate
+where either:
+  (a) You and Your Affiliates had annual gross revenue of at least one hundred
+      million United States dollars (US$100,000,000) in the most recently
+      completed fiscal year (or the trailing twelve (12) months if You have no
+      completed fiscal year); or
+  (b) the primary purpose of the Commercial Offering is to provide access to a
+      large language model or similar AI model whose inference is performed by
+      the Licensed Work or a Derivative Work, including hosted inference or
+      API access to such model.
+
+If You first exceed the revenue threshold in Section 1(a) after beginning a
+Commercial Offering, You may continue that Commercial Offering for ninety (90)
+days to obtain a separate commercial license under Section 3(d).
+
+"Hard Fork" means a modified version of the Licensed Work that You distribute,
+publish, or otherwise make publicly available as a separate ongoing project,
+or under a different name, rather than as a contribution to Licensor's
+upstream repository.
+
+"Third-Party Components" means components included with or used by the
+Licensed Work that are provided under separate license terms, as identified in
+the NOTICE file or the applicable source files.
+
+2. GRANT OF RIGHTS
+
+Subject to the terms and conditions of this License, Licensor hereby grants to
+You a worldwide, non-exclusive, royalty-free, perpetual (unless terminated
+under Section 5) license to use, copy, modify, merge, publish, distribute,
+sublicense, and sell copies of the Licensed Work and Derivative Works.
+
+3. CONDITIONS
+
+You may exercise the rights granted in Section 2 only if You comply with all
+of the following conditions:
+
+  (a) Notices. Redistributions of source code must retain the above copyright
+      notice, this list of conditions, and the disclaimer below. Redistributions
+      in binary form must reproduce the above copyright notice, this list of
+      conditions, and the disclaimer below in the documentation and/or other
+      materials provided with the distribution. You must include a copy of
+      this License and, where provided, the NOTICE file with any distribution.
+
+  (b) Attribution. Any distribution of the Licensed Work or a Derivative Work,
+      whether in source or binary form, must preserve reasonable attribution to
+      "NimbleChonk" and its copyright holders, and must clearly identify any
+      material modifications made to the Licensed Work. For binary or hosted
+      distributions, this attribution must appear in the accompanying
+      documentation, README, or an "About"/"Credits" screen. Attribution must
+      not state or imply that Licensor endorses You or Your Derivative Work.
+
+  (c) No Major Commercial Use. You may not exercise the rights granted in
+      Section 2 for any Major Commercial Use without a separate written
+      commercial license from Licensor. Internal Use is permitted and is not a
+      Commercial Offering. Nothing in this License restricts Your use of
+      Third-Party Components under their own license terms.
+
+  (d) Commercial Licensing. A separate commercial license may be obtained by
+      contacting Licensor through the project repository:
+      https://github.com/hamb1y/nimblechonk
+
+  (e) Hard-Fork Notice. Before, or within thirty (30) days after, first
+      distributing, publishing, or publicly making available a Hard Fork, You
+      must provide written notice to Licensor (for example, by opening an issue
+      or contacting Licensor through the project repository) that identifies:
+      (i) the name and location of the Hard Fork; (ii) a description of the
+      material changes from the Licensed Work; and (iii) the upstream commit
+      or version from which the Hard Fork was derived. This notice is
+      informational only and does not require Licensor's approval. Failure to
+      provide this notice is a breach of this License, curable under Section 5.
+
+  (f) No Endorsement; Trademarks. Neither the name "Hamb", "NimbleChonk", nor
+      the names or logos of Licensor or its contributors may be used to endorse
+      or promote products derived from the Licensed Work without prior written
+      permission, except for factual attribution and the Hard-Fork notice
+      required by this License. This License does not grant any trademark
+      rights.
+
+4. THIRD-PARTY COMPONENTS
+
+Third-Party Components remain under their respective licenses. Nothing in this
+License limits, restricts, or supersedes the rights granted under those
+licenses, and this License does not apply to Third-Party Components except to
+the extent they are incorporated into the Licensed Work. If a provision of this
+License conflicts with the license terms of a Third-Party Component, the terms
+of that Third-Party Component govern that component.
+
+5. TERMINATION
+
+This License and the rights granted under it terminate automatically if You
+materially breach any of its conditions. For a breach of Section 3(a), 3(b),
+or 3(e), the termination becomes effective only if You fail to cure the breach
+within thirty (30) days after receiving written notice of the breach from
+Licensor. Upon termination, You must cease all use and distribution of the
+Licensed Work and Derivative Works. Sections 1, 3(c), 3(d), 3(f), 4, 5, 6, 7,
+and 8 survive termination.
+
+6. DISCLAIMER OF WARRANTY
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
 AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
@@ -29,7 +152,21 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
----
+7. LIMITATION OF LIABILITY
 
-This project uses ChonkStream (https://github.com/Straull/ChonkStream),
-Copyright (c) 2026 Straull, licensed under the MIT License.
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT SHALL LICENSOR
+OR ITS CONTRIBUTORS BE LIABLE FOR ANY SPECIAL, INCIDENTAL, INDIRECT, OR
+CONSEQUENTIAL DAMAGES WHATSOEVER (INCLUDING, WITHOUT LIMITATION, DAMAGES FOR
+LOSS OF BUSINESS PROFITS, BUSINESS INTERRUPTION, LOSS OF BUSINESS INFORMATION,
+OR ANY OTHER PECUNIARY LOSS) ARISING OUT OF THE USE OF OR INABILITY TO USE THE
+LICENSED WORK, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+8. MISCELLANEOUS
+
+If any provision of this License is held unenforceable or invalid, that
+provision shall be modified to the minimum extent necessary to make it
+enforceable, and the remaining provisions shall remain in full force and
+effect. No waiver of any provision shall be deemed a waiver of any other
+provision or of any subsequent breach. This License constitutes the entire
+agreement between You and Licensor regarding the Licensed Work, except for any
+separate written commercial license or the terms of Third-Party Components.
