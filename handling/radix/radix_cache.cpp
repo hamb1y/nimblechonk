@@ -159,10 +159,8 @@ bool conv_matches_prefix(const SavedConv& sc, const std::vector<ChatMessage>& ms
         if (reason_out) *reason_out = "previous turn did not reach EOS";
         return false;
     }
-    if (effort != sc.effort) {
-        if (reason_out) *reason_out = "reasoning_effort changed (" + sc.effort + "->" + effort + ")";
-        return false;
-    }
+    // Note: effort is no longer part of the prompt, so we don't check it here.
+    // The effort is now passed separately to the runtime/sampler.
     if (tools_json != sc.tools_json) {
         if (reason_out) *reason_out = "tools schema changed";
         return false;
@@ -1154,7 +1152,7 @@ std::vector<int> RadixCache::resolve_chat(Engine& eng, DFlash2Gen* dflash, const
     }
 
     // Build full token-ID prompt so we can compare live RAM Trie depth vs NVMe depth fairly!
-    ids = build_prompt(tok, msgs, effort, tools_json);
+    ids = build_prompt(tok, msgs, tools_json);
 
     // Compute best live RAM match depth (Tier 2 exact-prefix or Tier 3 radix-rewind)
     size_t best_live_depth = 0;

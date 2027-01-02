@@ -24,6 +24,7 @@ struct SamplerParams {
     int top_k = 0;           // 0 disables
     f32 top_p = 1.0f;        // 1 disables
     u64 seed = 0;
+    std::string reasoning_effort = "low";  // low | high | max
 };
 
 // Opt-in logit adjustments of the server (presence / frequency penalties, logit_bias). Applied by Sampler::adjust to a

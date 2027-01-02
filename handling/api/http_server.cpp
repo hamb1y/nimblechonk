@@ -161,9 +161,9 @@ void handle_tokenize(int cfd, const HttpReq& req, const Runtime& rt,
                         else tools_json = tools_json_canonical(*jtools);
                     }
                     if (parse_err.empty()) {
-                        std::string ce = chat_error(msgs, effort);
+                        std::string ce = chat_error(msgs, "");
                         if (!ce.empty()) parse_err = ce;
-                        else ids = build_prompt(rt.tok, msgs, effort, tools_json);
+                        else ids = build_prompt(rt.tok, msgs, tools_json);
                     }
                 }
             } else {

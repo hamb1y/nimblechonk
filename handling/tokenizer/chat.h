@@ -2,7 +2,7 @@
 // Spec: docs/spec/07-tokenizer-and-chat-template.md sections 4-6.
 //
 //   prompt    := BOS [SYSTEM_PROMPT T(system) /SYSTEM_PROMPT] [AVAILABLE_TOOLS T(tools_json) /AVAILABLE_TOOLS]
-//                MODEL_SETTINGS T({"reasoning_effort": "<effort>"}) /MODEL_SETTINGS  turn*
+//                MODEL_SETTINGS T({}) /MODEL_SETTINGS  turn*
 //   user      := INST T(content) /INST
 //   assistant := [THINK T(reasoning) /THINK] T(content) (TOOL_CALLS T(name) ARGS T(arguments))* EOS
 //   tool      := TOOL_RESULTS T(content) /TOOL_RESULTS
@@ -71,25 +71,25 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
 // user message. It is what the chat page sends for this case.
 bool chat_implied_turn(const std::vector<ChatMessage>& messages, size_t i);
 
-// Exactly {"reasoning_effort": "<effort>"} (one space after the colon). Dies unless effort is low, high or max.
-std::string model_settings_json(const std::string& reasoning_effort);
+// Exactly {} (empty JSON object).
+std::string model_settings_json();
 
 // The whole prompt, ready for prefill. Dies with the message of chat_error() on an invalid conversation and if a
 // special token the conversation needs is absent from the tokenizer. tools_json, if not empty, is the already
 // serialised tool list (JSON with ", " and ": " separators, spec section 4); it is encoded verbatim. An empty list
 // ("", "[]" or "null") emits no tools block at all, as in the reference template.
 std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>& messages,
-                              const std::string& reasoning_effort, const std::string& tools_json = "");
+                              const std::string& tools_json = "");
 
 // Building blocks (append to ids; no validation of the conversation structure).
-void chat_begin(const Tekken& tok, const std::string* system, const std::string& reasoning_effort,
-                const std::string& tools_json, std::vector<int>& ids);       // BOS [system] [tools] settings
+void chat_begin(const Tekken& tok, const std::string* system, const std::string& tools_json,
+                std::vector<int>& ids);       // BOS [system] [tools] settings
 void chat_user(const Tekken& tok, std::string_view content, std::vector<int>& ids);
 void chat_user_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_break_id, int img_end_id,
                   const std::vector<ImageLayout>& layouts, int& img_cursor,
                   std::vector<int>& ids, std::vector<PromptEmbedRef>& refs);
 std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages,
-                                 const std::string& reasoning_effort, int img_id, int img_break_id, int img_end_id,
+                                 int img_id, int img_break_id, int img_end_id,
                                  const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
                                  const std::string& tools_json = "");
 void chat_assistant(const Tekken& tok, const ChatMessage& m, std::vector<int>& ids);     // ends with EOS
@@ -108,7 +108,7 @@ struct PromptCounts {
 };
 // Exactly the ids of build_prompt (no image) or build_prompt_mm (layouts / refs as there), with the counts. Expects a
 // conversation that chat_error() accepts (dies otherwise, as build_prompt does). Thread-safe (const tokenizer).
-std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& reasoning_effort,
+std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatMessage>& messages,
                                       int img_id, int img_break_id, int img_end_id, const std::vector<ImageLayout>& layouts,
                                       std::vector<PromptEmbedRef>& refs, PromptCounts& counts, const std::string& tools_json = "");
 void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<int>& ids);

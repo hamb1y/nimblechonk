@@ -276,7 +276,7 @@ static int cmd_bench(const CliArgs& a, const NimbleConfig& cfg, const std::strin
     }
 
     std::vector<ChatMessage> msgs = {{"user", prompt}};
-    std::vector<int> ids = build_prompt(rt.tok, msgs, cfg.model.effort);
+    std::vector<int> ids = build_prompt(rt.tok, msgs);
 
     for (int r = 0; r < repeat && !g_stop.load(); ++r) {
         rt.eng->reset_stats();
@@ -322,7 +322,7 @@ static int cmd_sweep(const CliArgs& a, const NimbleConfig& cfg, const std::strin
     for (const auto& tc : cases) {
         if (g_stop.load()) break;
         std::vector<ChatMessage> msgs = {{"user", tc.prompt}};
-        std::vector<int> ids = build_prompt(rt.tok, msgs, cfg.model.effort);
+        std::vector<int> ids = build_prompt(rt.tok, msgs);
         auto res = rt.run_completion(ids, sp, tokens, false, [](int) { return true; });
         double pre_tps = res.t_prefill > 0 ? res.n_prompt / res.t_prefill : 0.0;
         double dec_tps = res.t_gen > 0 ? res.n_gen / res.t_gen : 0.0;

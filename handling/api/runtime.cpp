@@ -1076,7 +1076,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
             }
         }
         std::vector<PromptEmbedRef> refs;
-        std::vector<int> ids = build_prompt_mm(tok, msgs, effort, vc.image_token_id, vc.image_break_token_id,
+        std::vector<int> ids = build_prompt_mm(tok, msgs, vc.image_token_id, vc.image_break_token_id,
                                                vc.image_end_token_id, layouts, refs, tools_json);
         std::vector<const f32*> embed_ov(ids.size(), nullptr);
         const int dim = vision->text_dim();
@@ -1103,7 +1103,7 @@ RunResult Runtime::run_chat_completion(const std::vector<ChatMessage>& msgs, con
         ((!msgs.empty() && msgs[0].role == "system") || !tools_json.empty())) {
         std::vector<int> hdr;
         const std::string* sys = (!msgs.empty() && msgs[0].role == "system") ? &msgs[0].content : nullptr;
-        chat_begin(tok, sys, effort, tools_json, hdr);
+        chat_begin(tok, sys, tools_json, hdr);
         if ((int)hdr.size() >= radix.opts.min_checkpoint_tokens &&
             hdr.size() < ids.size() &&
             std::equal(hdr.begin(), hdr.end(), ids.begin())) {

@@ -29,7 +29,7 @@
           libjpeg_turbo.dev
           libwebp
           ccache
-          # CUDA support (for GPU builds) - need nvrtc for runtime compilation
+          # CUDA support (for GPU builds)
           cudaPackages.cuda_nvrtc
           # cudaPackages.nvcc
           # cudaPackages.cudart
@@ -65,6 +65,7 @@
             pnpm
             # Wrapper for runtime paths
             makeWrapper
+            patchelf
           ]);
           shellHook = ''
             export CCACHE_DIR="$PWD/.ccache"
@@ -78,7 +79,7 @@
               export PATH="$PWD/build:$PATH"
             fi
             echo "🚀 NimbleChonk development shell ready"
-            echo '   Build with: cmake -B build -GNinja '"${cmakeFlags}"' && cmake --build build'
+            echo "   Build with: cmake -B build -GNinja '"${cmakeFlags}"' && cmake --build build"
             echo "   Or use:     ./build.py"
             echo "   Web dev:    cd handling/web-svelte && pnpm install && pnpm dev"
             echo "   Run server: nimblechonk serve"
@@ -196,10 +197,9 @@
           libwebpLib=$(pkg-config --variable=libdir libwebp)
           gccLib=$(g++ -print-file-name=libstdc++.so | xargs dirname)
           patchelf --set-rpath "\$ORIGIN/../lib:/run/opengl-driver/lib:$nvrtcLib:$liburingLib:$libpngLib:$libjpegLib:$libwebpLib:$gccLib" $out/bin/nimblechonk-bin
-          # Create wrapper with proper environment using makeWrapper (avoids escaping issues)
+          # Create wrapper with proper environment using makeWrapper
           makeWrapper $out/bin/nimblechonk-bin $out/bin/nimblechonk \
-            --set LD_LIBRARY_PATH "/run/opengl-driver/lib" \
-            --prefix LD_LIBRARY_PATH : "$nvrtcLib" \
+            --set LD_LIBRARY_PATH "/run/opengl-driver/lib:$nvrtcLib:$liburingLib:$libpngLib:$libjpegLib:$libwebpLib:$gccLib" \
             --set CUDA_HOME "${cudaPackages.cuda_nvrtc}/.." \
             --set CUDA_TOOLKIT_ROOT_DIR "${cudaPackages.cuda_nvrtc}/.." \
             --set CUDA_PATH "${cudaPackages.cuda_nvrtc}/.." \
@@ -207,6 +207,7 @@
             --set NIMBLECHONK_ASSETS_DIR "\$out/assets" \
             --set NIMBLECHONK_WEB_DIR "\$out/share/nimblechonk/handling/web-svelte/build" \
             --prefix PATH : "\$out/bin"
+          # Note: makeWrapper creates the wrapper with proper escaping
         '';
 
         # Formatting check (non-failing, just reports)

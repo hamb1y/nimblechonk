@@ -52,9 +52,8 @@ std::string chat_error(const std::vector<ChatMessage>& messages, const std::stri
     return std::string();
 }
 
-std::string model_settings_json(const std::string& effort) {
-    if (!effort_ok(effort)) die("reasoning_effort should be one of low, high, max, got '%s'", effort.c_str());
-    return "{\"reasoning_effort\": \"" + effort + "\"}";
+std::string model_settings_json() {
+    return "{}";
 }
 
 // The tools block is emitted iff the tool list is non-empty (spec section 4, jinja:33-35): "" and a serialised
@@ -66,9 +65,9 @@ static bool has_tools(const std::string& tools_json) {
     return !(t.empty() || t == "[]" || t == "null");
 }
 
-void chat_begin(const Tekken& tok, const std::string* system, const std::string& effort, const std::string& tools_json,
+void chat_begin(const Tekken& tok, const std::string* system, const std::string& tools_json,
                 std::vector<int>& ids) {
-    const std::string settings = model_settings_json(effort);
+    const std::string settings = model_settings_json();
     ids.push_back(tok.bos);
     if (system) {
         ids.push_back(tok.special("[SYSTEM_PROMPT]"));
@@ -127,19 +126,19 @@ void chat_user_mm(const Tekken& tok, const ChatMessage& m, int img_id, int img_b
     ids.push_back(tok.special("[/INST]"));
 }
 
-std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
+std::vector<int> build_prompt_mm(const Tekken& tok, const std::vector<ChatMessage>& messages,
                                  int img_id, int img_break_id, int img_end_id,
                                  const std::vector<ImageLayout>& layouts, std::vector<PromptEmbedRef>& refs,
                                  const std::string& tools_json) {
-    std::string err = chat_error(messages, effort);
+    std::string err = chat_error(messages, "");
     if (!err.empty()) die("chat: %s", err.c_str());
     refs.clear();
     std::vector<int> ids;
     size_t first = 0;
     if (!messages.empty() && messages[0].role == "system") {
-        chat_begin(tok, &messages[0].content, effort, tools_json, ids);
+        chat_begin(tok, &messages[0].content, tools_json, ids);
         first = 1;
-    } else chat_begin(tok, nullptr, effort, tools_json, ids);
+    } else chat_begin(tok, nullptr, tools_json, ids);
     int img_cursor = 0;
     for (size_t i = first; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
@@ -183,16 +182,16 @@ void chat_tool_result(const Tekken& tok, std::string_view content, std::vector<i
     ids.push_back(tok.special("[/TOOL_RESULTS]"));
 }
 
-std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
+std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>& messages,
                               const std::string& tools_json) {
-    std::string err = chat_error(messages, effort);
+    std::string err = chat_error(messages, "");
     if (!err.empty()) die("chat: %s", err.c_str());
     std::vector<int> ids;
     size_t first = 0;
     if (!messages.empty() && messages[0].role == "system") {
-        chat_begin(tok, &messages[0].content, effort, tools_json, ids);
+        chat_begin(tok, &messages[0].content, tools_json, ids);
         first = 1;
-    } else chat_begin(tok, nullptr, effort, tools_json, ids);
+    } else chat_begin(tok, nullptr, tools_json, ids);
     for (size_t i = first; i < messages.size(); i++) {
         const ChatMessage& m = messages[i];
         if (chat_implied_turn(messages, i)) ids.push_back(tok.eos);
@@ -208,12 +207,12 @@ std::vector<int> build_prompt(const Tekken& tok, const std::vector<ChatMessage>&
 std::vector<int> build_prompt_counted(const Tekken& tok, const std::vector<ChatMessage>& messages, const std::string& effort,
                                       int img_id, int img_break_id, int img_end_id, const std::vector<ImageLayout>& layouts,
                                       std::vector<PromptEmbedRef>& refs, PromptCounts& c, const std::string& tools_json) {
-    std::string err = chat_error(messages, effort);
+    std::string err = chat_error(messages, "");
     if (!err.empty()) die("chat: %s", err.c_str());
     refs.clear();
     c = PromptCounts();
     std::vector<int> ids;
-    const std::string settings = model_settings_json(effort);
+    const std::string settings = model_settings_json();
     const bool sys = !messages.empty() && messages[0].role == "system";
     ids.push_back(tok.bos);
     if (sys) {
