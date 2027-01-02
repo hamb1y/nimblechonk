@@ -42,6 +42,28 @@
 		input.style.height = 'auto';
 		input.style.height = Math.min(172, input.scrollHeight) + 'px';
 	}
+	function updateSetting(event: Event) {
+		const target = event.target;
+		if (!(target instanceof HTMLInputElement) && !(target instanceof HTMLTextAreaElement)) return;
+		if (target.dataset.setting === 'system') {
+			system = target.value;
+		} else if (target instanceof HTMLInputElement) {
+			if (target.dataset.setting === 'temperature') temperature = target.valueAsNumber;
+			if (target.dataset.setting === 'maxTokens') maxTokens = target.valueAsNumber;
+		}
+		syncSettings({ temperature, maxTokens, system });
+	}
+	function syncSettings(values: { temperature: number; maxTokens: number; system: string }) {
+		for (const element of document.querySelectorAll<HTMLElement>('[data-setting]')) {
+			if (!(element instanceof HTMLInputElement) && !(element instanceof HTMLTextAreaElement)) continue;
+			const value = values[element.dataset.setting as keyof typeof values];
+			if (value === undefined) continue;
+			const next = typeof value === 'number' && !Number.isFinite(value) ? '' : String(value);
+			if (element.value !== next) element.value = next;
+		}
+		const label = document.querySelector<HTMLElement>('[data-temperature-value]');
+		if (label) label.textContent = values.temperature.toFixed(1);
+	}
 	$effect(() => {
 		const last = turns.at(-1);
 		if (visible && follow && (last?.text || last?.reasoning || busy || note)) {
@@ -166,6 +188,7 @@
 </script>
 
 <svelte:window
+	oninput={updateSetting}
 	onpaste={paste}
 	ondragover={drag}
 	ondrop={drop}
@@ -340,8 +363,15 @@
 				</div>
 			</div>
 			<label>
-				<span class="spread">Temperature <span class="mono">{temperature.toFixed(1)}</span></span>
-				<input type="range" min="0" max="2" step="0.1" bind:value={temperature} />
+				<span class="spread">Temperature <span class="mono" data-temperature-value="value">{temperature.toFixed(1)}</span></span>
+				<input
+					type="range"
+					min="0"
+					max="2"
+					step="0.1"
+					data-setting="temperature"
+					value={temperature}
+				/>
 			</label>
 			<label>
 				Max tokens
@@ -351,12 +381,18 @@
 					min="1"
 					max={metrics?.ctx_max}
 					step="1"
-					bind:value={maxTokens}
+					data-setting="maxTokens"
+					value={maxTokens}
 				/>
 			</label>
 			<label>
 				System prompt <span class="muted">(optional)</span>
-				<textarea rows="5" bind:value={system} placeholder="Set instructions for the model…"></textarea>
+				<textarea
+					rows="5"
+					data-setting="system"
+					value={system}
+					placeholder="Set instructions for the model…"
+				></textarea>
 			</label>
 			<button
 				class="button"
@@ -365,6 +401,7 @@
 					temperature = 0.7;
 					maxTokens = 2048;
 					system = '';
+					syncSettings({ temperature, maxTokens, system });
 				}}
 			>
 				Reset defaults
